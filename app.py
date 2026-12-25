@@ -12,7 +12,7 @@ st.set_page_config(page_title="Tally+ Super GST Pro", page_icon="💎", layout="
 with st.sidebar:
     st.header("💎 Pro प्लान और लाइसेंस")
     license_key = st.text_input("Pro License Key डालें", type="password", placeholder="Demo: PRO2026")
-    is_pro = license_key.strip().upper() in ["PRO2026", "AGRA500", "VIP999"]
+    is_pro = license_key.strip().upper() in ["SHAURYA99", "TALLY7680", "AGRA9999"]
     if is_pro:
         st.success("✅ PRO PLAN एक्टिव है!")
     else:
