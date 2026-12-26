@@ -4,7 +4,83 @@ import io
 import urllib.parse
 import streamlit as st
 
-st.set_page_config(page_title="Tax Super GST Pro", layout="wide")
+st.set_page_config(
+    page_title="Tax Super GST Pro",
+    page_icon="🧾",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Clean, attractive ERP styling (no external dependencies)
+st.markdown(
+    """
+    <style>
+        .stApp {
+            background: linear-gradient(180deg, #f4f7fb 0%, #ffffff 45%);
+        }
+        .hero-card {
+            background: linear-gradient(135deg, #0f172a 0%, #1d4ed8 100%);
+            color: #ffffff;
+            padding: 20px 24px;
+            border-radius: 14px;
+            margin-bottom: 16px;
+            box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+        }
+        .hero-card h1 {
+            margin: 0 0 6px 0;
+            font-size: 1.75rem;
+            color: #ffffff;
+        }
+        .hero-card p {
+            margin: 0;
+            color: #dbeafe;
+            font-size: 0.95rem;
+        }
+        .plan-card {
+            background: #ffffff;
+            border: 1px solid #cbd5e1;
+            border-radius: 14px;
+            padding: 18px;
+            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.06);
+            margin-bottom: 10px;
+        }
+        .plan-card.featured {
+            border: 2px solid #2563eb;
+            box-shadow: 0 10px 24px rgba(37, 99, 235, 0.14);
+        }
+        .plan-price {
+            font-size: 1.45rem;
+            font-weight: 700;
+            color: #0f172a;
+            margin: 6px 0 10px 0;
+        }
+        .plan-badge {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            background: #dbeafe;
+            color: #1e40af;
+            margin-bottom: 8px;
+        }
+        div[data-testid="stMetric"] {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            padding: 12px 16px;
+            border-radius: 12px;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+PLAN_CONFIG = {
+    "Regular": {"price": 0, "label": "Free / Starter", "bulk_limit": 500, "badge": "STARTER"},
+    "Pro": {"price": 499, "label": "₹499 / mo", "bulk_limit": 10000, "badge": "POPULAR"},
+    "Pro Plus": {"price": 999, "label": "₹999 / mo", "bulk_limit": 50000, "badge": "GROWTH"},
+    "Infinity": {"price": 1999, "label": "₹1,999 / mo", "bulk_limit": 100000, "badge": "UNLIMITED"},
+}
 
 
 def esc_xml(val):
@@ -28,12 +104,20 @@ def get_supabase():
     return create_client(url, key)
 
 
+def get_owner_upi():
+    # Tumhare plan payments ke liye alag UPI ID (st.secrets mein OWNER_UPI_ID set kar sakte ho)
+    return str(st.secrets.get("OWNER_UPI_ID", "")).strip()
+
+
 def init_state():
     st.session_state.setdefault("bill_items", [])
     st.session_state.setdefault("inventory", [])
     st.session_state.setdefault("expenses", [])
     st.session_state.setdefault("session_invoices", [])
     st.session_state.setdefault("tax_ledger", [])
+    st.session_state.setdefault("current_plan", "Regular")
+    st.session_state.setdefault("plan_requests", [])
+    st.session_state.setdefault("selected_checkout_plan", "Pro")
 
 
 def build_xml(v_type, company, party, b_date, inv_no, total):
@@ -68,7 +152,7 @@ def build_text(company, gstin, upi, party, p_gst, inv_no, b_date, items, total):
 
 def make_upi_link(upi, name, amt, inv_no):
     u = (upi or "").strip()
-    if "@" not in u:
+    if "@" not in u or float(amt) <= 0:
         return ""
     q = {
         "pa": u,
@@ -80,10 +164,10 @@ def make_upi_link(upi, name, amt, inv_no):
     return "upi://pay?" + urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
 
 
-def show_qr(upi, name, amt, inv_no):
+def show_qr(upi, name, amt, inv_no, empty_msg="Valid UPI ID daalein.", key_suffix="bill"):
     link = make_upi_link(upi, name, amt, inv_no)
     if not link:
-        st.info("Sidebar mein valid UPI ID (jaise firm@upi) daalein.")
+        st.info(empty_msg)
         return
     st.code(link, language="text")
     try:
@@ -93,12 +177,13 @@ def show_qr(upi, name, amt, inv_no):
         buf = io.BytesIO()
         qr.save(buf, format="PNG")
         data = buf.getvalue()
-        st.image(data, caption=f"Scan to Pay Rs. {amt:.2f}", width=220)
+        st.image(data, caption=f"Scan to Pay Rs. {float(amt):.2f}", width=220)
         st.download_button(
             "Download QR PNG",
             data=data,
             file_name=f"{inv_no or 'qr'}.png",
             mime="image/png",
+            key=f"qr_dl_{key_suffix}",
         )
     except Exception:
         st.warning("Offline QR ke liye requirements.txt mein qrcode[pil] zaroori hai.")
@@ -116,16 +201,39 @@ def bulk_csv(prefix, start, count, b_date, v_type, party, amt):
 
 
 init_state()
-st.title("Tax Super GST Pro")
+
+current_plan = st.session_state.current_plan
+plan_meta = PLAN_CONFIG.get(current_plan, PLAN_CONFIG["Regular"])
+
+st.markdown(
+    f"""
+    <div class="hero-card">
+        <h1>Tax Super GST Pro</h1>
+        <p>Independent GST Billing, Bulk Export, Offline UPI QR &amp; Subscription Workspace &nbsp;|&nbsp; Active Plan: <strong>{esc_xml(current_plan)}</strong></p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 with st.sidebar:
     st.header("Firm Details")
     my_company = st.text_input("Company Name", "")
     my_gst = st.text_input("Firm GSTIN", "")
-    my_upi = st.text_input("UPI ID", "")
+    my_upi = st.text_input("UPI ID (Customer Bills)", "")
+    st.divider()
+    st.markdown(f"**Current Plan:** `{current_plan}`")
+    st.caption(f"Bulk Limit: {plan_meta['bulk_limit']:,} rows")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
-    ["Billing & Export", "Bulk Generator", "Inventory", "Expenses", "Reports & P&L", "Supabase History"]
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
+    [
+        "Billing & Export",
+        "Bulk Generator",
+        "Inventory",
+        "Expenses",
+        "Reports & P&L",
+        "Supabase History",
+        "Plans & Upgrade",
+    ]
 )
 
 with tab1:
@@ -143,35 +251,48 @@ with tab1:
         qty = st.number_input("Qty", min_value=0.0, value=1.0, step=1.0)
         rate = st.number_input("Rate", min_value=0.0, value=0.0, step=1.0)
         gst_pct = st.number_input("GST %", min_value=0.0, value=18.0, step=1.0)
-        if st.button("Add Item", use_container_width=True):
-            if item_name.strip() and qty > 0:
-                taxable = qty * rate
-                tax = taxable * (gst_pct / 100.0)
-                cgst = sgst = tax / 2.0 if mode == "Intra-State" else 0.0
-                igst = 0.0 if mode == "Intra-State" else tax
-                st.session_state.bill_items.append(
-                    {
-                        "Item": item_name.strip(),
-                        "HSN": hsn.strip(),
-                        "Qty": qty,
-                        "Rate": rate,
-                        "CGST": cgst,
-                        "SGST": sgst,
-                        "IGST": igst,
-                        "Total": taxable + tax,
-                    }
-                )
+        b_add, b_clr = st.columns([2, 1])
+        with b_add:
+            if st.button("Add Item", use_container_width=True, type="primary"):
+                if item_name.strip() and qty > 0:
+                    taxable = qty * rate
+                    tax = taxable * (gst_pct / 100.0)
+                    cgst = sgst = tax / 2.0 if mode == "Intra-State" else 0.0
+                    igst = 0.0 if mode == "Intra-State" else tax
+                    st.session_state.bill_items.append(
+                        {
+                            "Item": item_name.strip(),
+                            "HSN": hsn.strip(),
+                            "Qty": qty,
+                            "Rate": rate,
+                            "CGST": cgst,
+                            "SGST": sgst,
+                            "IGST": igst,
+                            "Total": taxable + tax,
+                        }
+                    )
+                    st.rerun()
+                else:
+                    st.warning("Item name aur Qty daalein.")
+        with b_clr:
+            if st.button("Clear", use_container_width=True):
+                st.session_state.bill_items = []
                 st.rerun()
-            else:
-                st.warning("Item name aur Qty daalein.")
 
     with c_r:
         items = st.session_state.bill_items
         if items:
             st.dataframe(items, use_container_width=True)
             t_cgst = sum(x["CGST"] for x in items)
+            t_sgst = sum(x["SGST"] for x in items)
+            t_igst = sum(x["IGST"] for x in items)
             g_tot = sum(x["Total"] for x in items)
-            st.metric("Grand Total", f"Rs. {g_tot:.2f}")
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("CGST", f"₹{t_cgst:.2f}")
+            m2.metric("SGST", f"₹{t_sgst:.2f}")
+            m3.metric("IGST", f"₹{t_igst:.2f}")
+            m4.metric("Grand Total", f"₹{g_tot:.2f}")
 
             if st.button("Supabase mein Save karein", type="primary", use_container_width=True):
                 if not my_company.strip() or not inv_no.strip():
@@ -209,83 +330,10 @@ with tab1:
             b3.link_button("WhatsApp", wa_url, use_container_width=True)
 
             st.divider()
-            show_qr(my_upi, my_company, g_tot, inv_no)
-        else:
-            st.info("Item add karein.")
-
-with tab2:
-    prefix = st.text_input("Prefix", "INV")
-    start = st.number_input("Start", min_value=1, value=1, step=1)
-    count = st.number_input("Count", min_value=1, max_value=100000, value=100000, step=1000)
-    amt = st.number_input("Amount", min_value=0.0, value=100.0, step=10.0)
-    csv_data = bulk_csv(prefix, start, count, datetime.date.today(), "Sales", "Bulk", amt)
-    st.download_button("Download CSV", csv_data, file_name="bulk_invoices.csv", mime="text/csv")
-
-    batch_size = st.number_input("Batch Size (Max 500)", min_value=1, max_value=500, value=200, step=50)
-    if st.button("Push Batch to Supabase"):
-        if not my_company.strip():
-            st.warning("Sidebar mein Company Name daalein.")
-        else:
-            try:
-                sb = get_supabase()
-                f_res = (
-                    sb.table("firms")
-                    .insert({"name": my_company.strip(), "gstin": my_gst.strip(), "upi_id": my_upi.strip()})
-                    .execute()
-                )
-                fid = f_res.data[0]["id"]
-                rows = [
-                    {
-                        "firm_id": fid,
-                        "invoice_number": f"{prefix.strip() or 'INV'}-{int(start) + i:06d}",
-                        "total_amount": float(amt),
-                    }
-                    for i in range(int(batch_size))
-                ]
-                sb.table("invoices").insert(rows).execute()
-                st.success(f"{int(batch_size)} records Supabase mein save ho gaye!")
-            except Exception as e:
-                st.error(f"Batch save error: {e}")
-
-with tab3:
-    n = st.text_input("Stock Name", key="sn")
-    h = st.text_input("Stock HSN", key="sh")
-    r = st.number_input("Stock Rate", min_value=0.0, value=0.0, key="sr")
-    s = st.number_input("Stock Qty", min_value=0.0, value=0.0, key="ss")
-    if st.button("Add Stock") and n.strip():
-        st.session_state.inventory.append({"Name": n.strip(), "HSN": h.strip(), "Rate": r, "Stock": s})
-        st.rerun()
-    if st.session_state.inventory:
-        st.dataframe(st.session_state.inventory, use_container_width=True)
-
-with tab4:
-    cat = st.selectbox("Category", ["Rent", "Salary", "Electricity", "Transport", "Other"])
-    e_amt = st.number_input("Expense Amount", min_value=0.0, value=0.0, step=10.0)
-    if st.button("Save Expense") and e_amt > 0:
-        st.session_state.expenses.append({"Date": str(datetime.date.today()), "Category": cat, "Amount": e_amt})
-        st.rerun()
-    if st.session_state.expenses:
-        st.dataframe(st.session_state.expenses, use_container_width=True)
-
-with tab5:
-    sales = sum(x["Total"] for x in st.session_state.session_invoices if x["Type"] == "Sales")
-    exp = sum(x["Amount"] for x in st.session_state.expenses)
-    st.metric("Net P&L", f"Rs. {sales - exp:.2f}")
-    months = sorted({x["Month"] for x in st.session_state.tax_ledger})
-    if months:
-        m_sel = st.selectbox("Month", months)
-        grouped = {}
-        for row in st.session_state.tax_ledger:
-            if row["Month"] == m_sel and row["Type"] == "Sales":
-                k = (row["Item"], row["HSN"])
-                grouped[k] = grouped.get(k, 0.0) + row["CGST"]
-        st.table([{"Item": k[0], "HSN": k[1], "CGST": v} for k, v in grouped.items()])
-
-with tab6:
-    if st.button("Refresh Records"):
-        try:
-            sb = get_supabase()
-            st.dataframe(sb.table("firms").select("*").execute().data, use_container_width=True)
-            st.dataframe(sb.table("invoices").select("*").execute().data, use_container_width=True)
-        except Exception as e:
-            st.error(f"Load error: {e}")
+            st.caption("Customer Payment QR (seedha user ki sidebar UPI ID par jayega)")
+            show_qr(
+                my_upi,
+                my_company,
+                g_tot,
+                inv_no,
+                empty_msg="Sidebar mein valid UPI ID (jaise firm@upi) daalein.",
