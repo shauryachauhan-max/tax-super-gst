@@ -95,8 +95,8 @@ class Voucher:
     lines: List[LedgerLine] = field(default_factory=list)
 
     def totals(self) -> Tuple[Decimal, Decimal]:
-        dr = sum((l.debit for l in self.lines), Decimal("0.00"))
-        cr = sum((l.credit for l in self.lines), Decimal("0.00"))
+        dr = sum((line.debit for line in self.lines), Decimal("0.00"))
+        cr = sum((line.credit for line in self.lines), Decimal("0.00"))
         return money(dr), money(cr)
 
     def is_balanced(self) -> bool:
@@ -132,40 +132,24 @@ class AccountingEngine:
             }
         )
 
-    def cancel_voucher(self, voucher_no: str, actor: str = "owner") -> bool:
-        for v in self.vouchers:
-            if v.voucher_no == voucher_no:
-                v.status = "CANCELLED"
-                self.audit_trail.append(
-                    {
-                        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "actor": actor,
-                        "action": "CANCEL_VOUCHER",
-                        "ref": voucher_no,
-                        "type": v.voucher_type,
-                    }
-                )
-                return True
-        return False
-
     def trial_balance(self) -> List[Dict[str, Any]]:
         agg: Dict[str, Dict[str, Any]] = {}
-        for v in self.vouchers:
-            if v.status == "CANCELLED":
+        for voucher in self.vouchers:
+            if voucher.status == "CANCELLED":
                 continue
-            for l in v.lines:
+            for line in voucher.lines:
                 row = agg.setdefault(
-                    l.account_code,
+                    line.account_code,
                     {
-                        "code": l.account_code,
-                        "name": l.account_name,
-                        "type": l.account_type,
+                        "code": line.account_code,
+                        "name": line.account_name,
+                        "type": line.account_type,
                         "debit": Decimal("0.00"),
                         "credit": Decimal("0.00"),
                     },
                 )
-                row["debit"] += l.debit
-                row["credit"] += l.credit
+                row["debit"] += line.debit
+                row["credit"] += line.credit
         return list(agg.values())
 
     def pnl_and_balance_sheet(self) -> Dict[str, Decimal]:
@@ -223,19 +207,29 @@ def esc_xml(val: Any) -> str:
     )
 
 
+def get_secret(name: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(name, default)).strip()
+    except Exception:
+        return default
+
+
 @st.cache_resource
 def get_supabase():
-    from supabase import create_client
+    try:
+        from supabase import create_client
+    except Exception as exc:
+        raise RuntimeError("supabase library installed nahi hai.") from exc
 
-    url = str(st.secrets.get("SUPABASE_URL", "")).strip()
-    key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
+    url = get_secret("SUPABASE_URL")
+    key = get_secret("SUPABASE_KEY")
     if not url or not key:
         raise RuntimeError("Secrets mein SUPABASE_URL aur SUPABASE_KEY daalein.")
     return create_client(url, key)
 
 
 def get_owner_upi() -> str:
-    return str(st.secrets.get("OWNER_UPI_ID", "")).strip()
+    return get_secret("OWNER_UPI_ID")
 
 
 def build_einvoice_payload(
@@ -290,10 +284,10 @@ def build_einvoice_payload(
 
 
 def generate_einvoice_sandbox(payload: Dict[str, Any]) -> Dict[str, Any]:
-    mode = str(st.secrets.get("EINV_MODE", "MOCK")).strip().upper()
-    base_url = str(st.secrets.get("EINV_BASE_URL", "")).strip()
-    api_key = str(st.secrets.get("EINV_API_KEY", "")).strip()
-    bearer = str(st.secrets.get("EINV_BEARER_TOKEN", "")).strip()
+    mode = get_secret("EINV_MODE", "MOCK").upper()
+    base_url = get_secret("EINV_BASE_URL")
+    api_key = get_secret("EINV_API_KEY")
+    bearer = get_secret("EINV_BEARER_TOKEN")
 
     if mode != "SANDBOX" or not base_url:
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -574,4 +568,13 @@ with tab1:
 
             if st.button("Post Ledger & Save Supabase", type="primary", use_container_width=True):
                 if not my_company.strip() or not inv_no.strip():
-                    st.warning("Company Name aur Invoice Nu
+                    st.warning("Company Name aur Invoice Number zaroori hain.")
+                else:
+                    try:
+                        base_d = money(t_taxable)
+                        tax_d = money(t_tax)
+                        gross_d = money(g_tot)
+                        if v_type == "Purchase":
+                            lines = [
+                                LedgerLine("5001", "Purchases", "EXPENSE", debit=base_d),
+                                Le
