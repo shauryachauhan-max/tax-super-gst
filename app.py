@@ -7,12 +7,12 @@ import io
 import qrcode
 from fpdf import FPDF
 
-st.set_page_config(page_title="Tally+ Super GST Pro", page_icon="💎", layout="wide")
+st.set_page_config(page_title="Tax Super GST Pro", page_icon="💎", layout="wide")
 
 with st.sidebar:
     st.header("💎 Pro प्लान और लाइसेंस")
     license_key = st.text_input("Pro License Key डालें", type="password", placeholder="Demo: PRO2026")
-    is_pro = license_key.strip().upper() in ["SHAURYA99", "TALLY7680", "AGRA9999"]
+    is_pro = license_key.strip().upper() in ["SHAURYA99", "VIP7680", "AGRA9999"]
     if is_pro:
         st.success("✅ PRO PLAN एक्टिव है!")
     else:
@@ -24,11 +24,11 @@ with st.sidebar:
     my_gst = st.text_input("आपका GSTIN", "09AABCU9603R1ZM")
     my_upi = st.text_input("आपकी UPI ID", "agrawaltraders@upi")
     voucher_type = st.selectbox("वाउचर प्रकार", ["Sales", "Purchase"])
-    tally_url = st.text_input("Tally Port URL", "http://localhost:9000")
+    tally_url = st.text_input("ERP/XML Port URL", "http://localhost:9000")
 
-st.title("💎 Tally+ Super GST, WhatsApp और अकाउंटिंग सॉफ्टवेयर")
+st.title("💎 Tax Super GST, WhatsApp और अकाउंटिंग सॉफ्टवेयर")
 
-def build_tally_xml(vouchers_list, v_type):
+def build_erp_xml(vouchers_list, v_type):
     v_xml = ""
     for v in vouchers_list:
         t_date = v["date"].replace("-", "")
