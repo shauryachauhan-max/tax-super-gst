@@ -40,6 +40,52 @@ def calc_tax(q, r, p, mode, rcm=False):
     ig = Decimal("0.00") if mode == "Intra-State" else tax
     return base, cg, sg, ig, base + (Decimal("0.00") if rcm else tax)
 
+def fetch_gstin_details(gstin: str) -> dict:
+    g = (gstin or "").strip().upper()
+    if not valid_gst(g):
+        return {"ok": False, "error": "Invalid GSTIN format"}
+    key = sec("GST_API_KEY")
+    provider = (sec("GST_API_PROVIDER") or "gstinapi").lower()
+    if not key:
+        return {"ok": False, "error": "Secrets mein GST_API_KEY set nahi hai"}
+    try:
+        if provider == "sandbox":
+            url = "https://api.sandbox.co.in/gst/compliance/public/gstin/search"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"gstin": g}).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": key,
+                    "authorization": key,
+                    "x-accept-cache": "true",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
+                raw = json.loads(r.read().decode("utf-8"))
+                d = (raw.get("data") or {}).get("data") or {}
+                addr = ((d.get("pradr") or {}).get("addr") or {})
+                return {
+                    "ok": True,
+                    "name": d.get("lgnm") or d.get("tradeNam") or "",
+                    "status": d.get("sts") or d.get("dty") or "",
+                    "address": ", ".join(str(x) for x in addr.values() if x),
+                }
+        url = f"https://www.gstinapi.in/v1/gstin/{urllib.parse.quote(g)}"
+        req = urllib.request.Request(url, method="GET", headers={"x-api-key": key})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = json.loads(r.read().decode("utf-8"))
+            d = raw.get("data") or raw
+            return {
+                "ok": True,
+                "name": d.get("legal_name") or d.get("trade_name") or "",
+                "status": d.get("status") or "",
+                "address": d.get("address") or "",
+            }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
 @dataclass
 class Line:
     code: str; name: str; kind: str; dr: Decimal = Decimal("0.00"); cr: Decimal = Decimal("0.00")
@@ -121,7 +167,7 @@ def show_qr(upi, name, amt, ref, key):
         st.download_button("QR PNG", buf.getvalue(), f"{ref or 'qr'}.png", "image/png", key=key)
     except Exception: st.caption("QR image ke liye qrcode[pil] chahiye.")
 
-for k, v in [("items", []), ("inv_rows", []), ("stock", []), ("exp", []), ("plan", "Regular"), ("reqs", []), ("gst_box", 18.0), ("gst_key", "")]:
+for k, v in [("items", []), ("inv_rows", []), ("stock", []), ("exp", []), ("plan", "Regular"), ("reqs", []), ("gst_box", 18.0), ("gst_key", ""), ("b_party", "Cash")]:
     if k not in st.session_state: st.session_state[k] = v
 if "eng" not in st.session_state: st.session_state.eng = Engine()
 
@@ -147,8 +193,17 @@ with t1:
     c1, c2, c3, c4 = st.columns(4)
     inv = c1.text_input("Invoice No", "INV-001", key="b_inv")
     vtype = c2.selectbox("Type", ["SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE"], key="b_vtype")
-    party = c3.text_input("Party", "Cash", key="b_party")
+    party = c3.text_input("Party", key="b_party")
     pgst = c4.text_input("Party GSTIN", "", key="b_pgst")
+    if st.button("Fetch GSTIN", key="fetch_gst_btn"):
+        info = fetch_gstin_details(pgst)
+        if info.get("ok"):
+            st.session_state["b_party"] = info.get("name") or party
+            st.success(f"{info.get('name')} | Status: {info.get('status')}")
+            if info.get("address"): st.caption(info["address"])
+            st.rerun()
+        else:
+            st.warning(info.get("error", "Lookup failed"))
     rcm = st.checkbox("RCM", key="b_rcm")
     mode = st.selectbox("Mode", ["Intra-State", "Inter-State"], index=0 if gst_mode(fgst, pgst) == "Intra-State" else 1, key="b_mode")
     i1, i2, i3, i4 = st.columns(4)
