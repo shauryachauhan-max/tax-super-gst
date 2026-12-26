@@ -127,7 +127,7 @@ with tab1:
 
         if st.session_state.tally_items:
             single_v = [{"date": str(bill_date), "invoice_no": invoice_no, "party_name": party_name, "party_gst": party_gst, "irn": irn_no, "items": st.session_state.tally_items, "total_cgst": t_cgst, "total_sgst": t_cgst, "grand_total": g_tot}]
-            xml_out = build_tally_xml(single_v, voucher_type)
+            xml_out = build_erp_xml(single_v, voucher_type)
             pdf_out = make_pdf(my_gst, party_name, party_gst, invoice_no, str(bill_date), irn_no, st.session_state.tally_items)
             wa_msg = urllib.parse.quote(f"नमस्ते {party_name}, {my_company} से आपका बिल {invoice_no} (₹{g_tot:.2f}) तैयार है। UPI: {my_upi}")
             
