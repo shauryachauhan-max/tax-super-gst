@@ -18,6 +18,62 @@ PLAN_CONFIG = {
     "Infinity": {"price": 1999, "label": "Rs. 1,999 / mo", "bulk_limit": 100000, "tag": "UNLIMITED"},
 }
 
+# Common HSN/SAC codes mapped to standard GST slabs (manual override hamesha allowed hai)
+HSN_GST_MAP = {
+    "1006": 5.0,   # Rice
+    "1001": 5.0,   # Wheat
+    "1101": 5.0,   # Atta / Flour
+    "0401": 0.0,   # Fresh Milk
+    "0402": 5.0,   # Milk Powder / Condensed
+    "1701": 5.0,   # Sugar
+    "1905": 18.0,  # Bakery / Biscuits
+    "2106": 18.0,  # Food preparations
+    "3004": 12.0,  # Medicines
+    "3304": 18.0,  # Cosmetics
+    "3401": 18.0,  # Soap
+    "4802": 12.0,  # Paper
+    "4901": 0.0,   # Books
+    "6109": 5.0,   # T-shirts (basic slab)
+    "6203": 12.0,  # Men's suits/trousers
+    "6403": 18.0,  # Footwear
+    "7308": 18.0,  # Iron/Steel structures
+    "8471": 18.0,  # Computers / Laptops
+    "8517": 18.0,  # Mobile phones / Telecom
+    "8528": 18.0,  # Monitors / TVs
+    "8703": 28.0,  # Passenger vehicles
+    "9403": 18.0,  # Furniture
+    "9954": 18.0,  # Construction services
+    "9963": 5.0,   # Restaurant services
+    "9971": 18.0,  # Financial services
+    "9983": 18.0,  # IT / Professional services
+}
+
+
+def detect_gst_rate(item_name, hsn, default=18.0):
+    code = "".join(ch for ch in (hsn or "") if ch.isdigit())
+    for length in (8, 6, 4, 2):
+        if len(code) >= length and code[:length] in HSN_GST_MAP:
+            return HSN_GST_MAP[code[:length]], f"HSN {code[:length]}"
+
+    name = (item_name or "").lower()
+    if any(k in name for k in ("milk", "doodh", "book", "kitab", "salt", "namak")):
+        return 0.0, "Item Keyword"
+    if any(k in name for k in ("rice", "chawal", "wheat", "gehu", "atta", "sugar", "chini", "tea", "chai")):
+        return 5.0, "Item Keyword"
+    if any(k in name for k in ("medicine", "dawa", "tablet", "syrup", "paper")):
+        return 12.0, "Item Keyword"
+    if any(k in name for k in ("car", "luxury", "ac ", "air conditioner", "cement")):
+        return 28.0, "Item Keyword"
+    return default, "Default"
+
+
+def detect_gst_mode(firm_gstin, party_gstin):
+    f_code = (firm_gstin or "").strip()[:2]
+    p_code = (party_gstin or "").strip()[:2]
+    if f_code.isdigit() and p_code.isdigit():
+        return ("Intra-State" if f_code == p_code else "Inter-State"), True
+    return "Intra-State", False
+
 
 def esc_xml(val):
     s = "" if val is None else str(val)
@@ -53,6 +109,8 @@ def init_state():
     st.session_state.setdefault("current_plan", "Regular")
     st.session_state.setdefault("plan_requests", [])
     st.session_state.setdefault("selected_checkout_plan", "Pro")
+    st.session_state.setdefault("last_auto_gst_key", "")
+    st.session_state.setdefault("gst_pct_input", 18.0)
 
 
 def build_xml(v_type, company, party, b_date, inv_no, total):
@@ -78,7 +136,8 @@ def build_text(company, gstin, upi, party, p_gst, inv_no, b_date, items, total):
     ]
     for i, r in enumerate(items, 1):
         out.append(
-            f"{i}. {r['Item']} (HSN {r['HSN'] or '-'}) x{r['Qty']} @ {r['Rate']:.2f} = {r['Total']:.2f}"
+            f"{i}. {r['Item']} (HSN {r['HSN'] or '-'}) x{r['Qty']} @ {r['Rate']:.2f} "
+            f"[GST {r.get('GST%', 0):.1f}%] = {r['Total']:.2f}"
         )
     out.append("-" * 40)
     out.append(f"GRAND TOTAL: Rs. {total:.2f}")
@@ -142,7 +201,7 @@ plan_meta = PLAN_CONFIG.get(current_plan, PLAN_CONFIG["Regular"])
 
 st.title("Tax Super GST Pro")
 st.caption(
-    f"Independent GST Billing, Bulk Export, Offline UPI QR & Plans  |  Active Plan: {current_plan}"
+    f"Independent GST Billing, Auto-GST, Bulk Export, Offline UPI QR & Plans  |  Active Plan: {current_plan}"
 )
 
 with st.sidebar:
@@ -172,15 +231,35 @@ with tab1:
         inv_no = st.text_input("Invoice Number", "")
         b_date = st.date_input("Bill Date", datetime.date.today())
         v_type = st.selectbox("Voucher Type", ["Sales", "Purchase", "Debit Note", "Credit Note"])
-        mode = st.radio("GST Mode", ["Intra-State", "Inter-State"], horizontal=True)
         party = st.text_input("Party Name", "")
         p_gst = st.text_input("Party GSTIN", "")
+
+        auto_mode, mode_detected = detect_gst_mode(my_gst, p_gst)
+        mode_idx = 0 if auto_mode == "Intra-State" else 1
+        mode = st.radio(
+            "GST Mode",
+            ["Intra-State", "Inter-State"],
+            index=mode_idx,
+            horizontal=True,
+        )
+        if mode_detected:
+            st.caption(f"Auto-detected from GSTIN state codes: {auto_mode}")
+
         st.divider()
         item_name = st.text_input("Item Name", "")
         hsn = st.text_input("HSN/SAC", "")
+
+        auto_gst_rate, gst_source = detect_gst_rate(item_name, hsn, default=18.0)
+        lookup_key = f"{item_name.strip().lower()}|{hsn.strip()}"
+        if st.session_state.get("last_auto_gst_key") != lookup_key:
+            st.session_state["last_auto_gst_key"] = lookup_key
+            st.session_state["gst_pct_input"] = float(auto_gst_rate)
+
         qty = st.number_input("Qty", min_value=0.0, value=1.0, step=1.0)
         rate = st.number_input("Rate", min_value=0.0, value=0.0, step=1.0)
-        gst_pct = st.number_input("GST %", min_value=0.0, value=18.0, step=1.0)
+        gst_pct = st.number_input("GST % (Auto / Editable)", min_value=0.0, step=1.0, key="gst_pct_input")
+        st.caption(f"Auto-GST source: {gst_source} -> {auto_gst_rate:.1f}% (zaroorat ho to edit karein)")
+
         b_add, b_clr = st.columns([2, 1])
         with b_add:
             if st.button("Add Item", use_container_width=True, type="primary"):
@@ -195,6 +274,7 @@ with tab1:
                             "HSN": hsn.strip(),
                             "Qty": qty,
                             "Rate": rate,
+                            "GST%": gst_pct,
                             "CGST": cgst,
                             "SGST": sgst,
                             "IGST": igst,
@@ -305,7 +385,8 @@ with tab1:
 with tab2:
     max_bulk = plan_meta["bulk_limit"]
     st.info(
-        f"Active Plan: **{current_plan}** — Max Bulk Limit: **{max_bulk:,}** records. Upgrade ke liye **Plans & Upgrade** tab dekhein."
+        f"Active Plan: **{current_plan}** — Max Bulk Limit: **{max_bulk:,}** records. "
+        "Upgrade ke liye **Plans & Upgrade** tab dekhein."
     )
 
     c1, c2, c3, c4 = st.columns(4)
@@ -437,51 +518,3 @@ with tab7:
                 if p_name == "Regular":
                     if st.button("Activate Regular", key="btn_regular", use_container_width=True):
                         st.session_state.current_plan = "Regular"
-                        st.rerun()
-                else:
-                    if st.button(
-                        f"Choose {p_name}",
-                        key=f"btn_{p_name}",
-                        use_container_width=True,
-                        type="primary" if p_name == "Pro Plus" else "secondary",
-                    ):
-                        st.session_state.selected_checkout_plan = p_name
-                        st.rerun()
-
-    sel_plan = st.session_state.selected_checkout_plan
-    if sel_plan in PLAN_CONFIG and PLAN_CONFIG[sel_plan]["price"] > 0:
-        st.divider()
-        st.markdown(f"### Checkout: **{sel_plan}** ({PLAN_CONFIG[sel_plan]['label']})")
-        c_pay1, c_pay2 = st.columns([1.2, 1])
-        with c_pay1:
-            utr = st.text_input("Payment UTR / Reference ID", "")
-            if st.button("Submit UTR & Activate Plan (Session)", type="primary"):
-                st.session_state.current_plan = sel_plan
-                st.session_state.plan_requests.append(
-                    {
-                        "Time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "Company": my_company or "-",
-                        "Plan": sel_plan,
-                        "Amount": PLAN_CONFIG[sel_plan]["price"],
-                        "UTR": utr.strip() or "PENDING_VERIFY",
-                    }
-                )
-                st.success(
-                    f"{sel_plan} activate ho gaya! Production ke liye UTR ko Supabase mein verify karein."
-                )
-                st.rerun()
-        with c_pay2:
-            owner_upi = get_owner_upi()
-            show_qr(
-                owner_upi,
-                "Tax Super GST Pro",
-                PLAN_CONFIG[sel_plan]["price"],
-                f"PLAN-{sel_plan.replace(' ', '').upper()}",
-                empty_msg="Streamlit Secrets mein OWNER_UPI_ID set karein taaki plan payment QR dikhe.",
-                key_suffix="owner_plan",
-            )
-
-    if st.session_state.plan_requests:
-        st.divider()
-        st.subheader("Plan Requests Log")
-        st.dataframe(st.session_state.plan_requests, use_container_width=True)
