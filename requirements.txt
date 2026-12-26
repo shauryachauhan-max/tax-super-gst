@@ -1,5 +1,5 @@
 streamlit
-qrcode
-pillow
-fpdf2
 supabase
+qrcode[pil]
+pillow
+
