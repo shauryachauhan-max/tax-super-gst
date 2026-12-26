@@ -1,7 +1,14 @@
 import csv
 import datetime
+import hashlib
 import io
+import json
 import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Dict, List, Tuple
+
 import streamlit as st
 
 st.set_page_config(
@@ -11,45 +18,176 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-PLAN_CONFIG = {
+PLAN_CONFIG: Dict[str, Dict[str, Any]] = {
     "Regular": {"price": 0, "label": "Free / Starter", "bulk_limit": 500, "tag": "STARTER"},
     "Pro": {"price": 499, "label": "Rs. 499 / mo", "bulk_limit": 10000, "tag": "POPULAR"},
     "Pro Plus": {"price": 999, "label": "Rs. 999 / mo", "bulk_limit": 50000, "tag": "GROWTH"},
     "Infinity": {"price": 1999, "label": "Rs. 1,999 / mo", "bulk_limit": 100000, "tag": "UNLIMITED"},
 }
 
-# Common HSN/SAC codes mapped to standard GST slabs (manual override hamesha allowed hai)
-HSN_GST_MAP = {
-    "1006": 5.0,   # Rice
-    "1001": 5.0,   # Wheat
-    "1101": 5.0,   # Atta / Flour
-    "0401": 0.0,   # Fresh Milk
-    "0402": 5.0,   # Milk Powder / Condensed
-    "1701": 5.0,   # Sugar
-    "1905": 18.0,  # Bakery / Biscuits
-    "2106": 18.0,  # Food preparations
-    "3004": 12.0,  # Medicines
-    "3304": 18.0,  # Cosmetics
-    "3401": 18.0,  # Soap
-    "4802": 12.0,  # Paper
-    "4901": 0.0,   # Books
-    "6109": 5.0,   # T-shirts (basic slab)
-    "6203": 12.0,  # Men's suits/trousers
-    "6403": 18.0,  # Footwear
-    "7308": 18.0,  # Iron/Steel structures
-    "8471": 18.0,  # Computers / Laptops
-    "8517": 18.0,  # Mobile phones / Telecom
-    "8528": 18.0,  # Monitors / TVs
-    "8703": 28.0,  # Passenger vehicles
-    "9403": 18.0,  # Furniture
-    "9954": 18.0,  # Construction services
-    "9963": 5.0,   # Restaurant services
-    "9971": 18.0,  # Financial services
-    "9983": 18.0,  # IT / Professional services
+HSN_GST_MAP: Dict[str, float] = {
+    "1006": 5.0,
+    "1001": 5.0,
+    "1101": 5.0,
+    "0401": 0.0,
+    "0402": 5.0,
+    "1701": 5.0,
+    "1905": 18.0,
+    "2106": 18.0,
+    "3004": 12.0,
+    "3304": 18.0,
+    "3401": 18.0,
+    "4802": 12.0,
+    "4901": 0.0,
+    "6109": 5.0,
+    "6203": 12.0,
+    "6403": 18.0,
+    "7308": 18.0,
+    "8471": 18.0,
+    "8517": 18.0,
+    "8528": 18.0,
+    "8703": 28.0,
+    "9403": 18.0,
+    "9954": 18.0,
+    "9963": 5.0,
+    "9971": 18.0,
+    "9983": 18.0,
 }
 
+RECOVERY_SQL = """alter table public.invoices
+  add column if not exists is_deleted boolean not null default false,
+  add column if not exists deleted_at timestamptz;
 
-def detect_gst_rate(item_name, hsn, default=18.0):
+create table if not exists public.audit_logs (
+  id bigserial primary key,
+  created_at timestamptz not null default now(),
+  action text not null,
+  table_name text not null,
+  record_ref text,
+  details jsonb
+);
+
+grant select, insert, update on table public.invoices to anon, authenticated;
+grant select, insert on table public.audit_logs to anon, authenticated;"""
+
+
+def money(val: Any) -> Decimal:
+    return Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+@dataclass
+class LedgerLine:
+    account_code: str
+    account_name: str
+    account_type: str
+    debit: Decimal = Decimal("0.00")
+    credit: Decimal = Decimal("0.00")
+
+
+@dataclass
+class Voucher:
+    voucher_no: str
+    voucher_type: str
+    date: str
+    party: str = ""
+    narration: str = ""
+    status: str = "POSTED"
+    lines: List[LedgerLine] = field(default_factory=list)
+
+    def totals(self) -> Tuple[Decimal, Decimal]:
+        dr = sum((l.debit for l in self.lines), Decimal("0.00"))
+        cr = sum((l.credit for l in self.lines), Decimal("0.00"))
+        return money(dr), money(cr)
+
+    def is_balanced(self) -> bool:
+        dr, cr = self.totals()
+        return dr == cr and dr > Decimal("0.00")
+
+
+class AccountingEngine:
+    def __init__(self) -> None:
+        self.accounts: Dict[str, Tuple[str, str]] = {}
+        self.vouchers: List[Voucher] = []
+        self.audit_trail: List[Dict[str, str]] = []
+
+    def add_account(self, code: str, name: str, account_type: str) -> None:
+        self.accounts[code] = (name, account_type.upper())
+
+    def post_voucher(self, voucher: Voucher, actor: str = "owner") -> None:
+        if not voucher.is_balanced():
+            dr, cr = voucher.totals()
+            raise ValueError(f"Unbalanced voucher {voucher.voucher_no}: Dr={dr}, Cr={cr}")
+        for line in voucher.lines:
+            if line.account_code not in self.accounts:
+                self.add_account(line.account_code, line.account_name, line.account_type)
+        voucher.status = "POSTED"
+        self.vouchers.append(voucher)
+        self.audit_trail.append(
+            {
+                "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "actor": actor,
+                "action": "POST_VOUCHER",
+                "ref": voucher.voucher_no,
+                "type": voucher.voucher_type,
+            }
+        )
+
+    def cancel_voucher(self, voucher_no: str, actor: str = "owner") -> bool:
+        for v in self.vouchers:
+            if v.voucher_no == voucher_no:
+                v.status = "CANCELLED"
+                self.audit_trail.append(
+                    {
+                        "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "actor": actor,
+                        "action": "CANCEL_VOUCHER",
+                        "ref": voucher_no,
+                        "type": v.voucher_type,
+                    }
+                )
+                return True
+        return False
+
+    def trial_balance(self) -> List[Dict[str, Any]]:
+        agg: Dict[str, Dict[str, Any]] = {}
+        for v in self.vouchers:
+            if v.status == "CANCELLED":
+                continue
+            for l in v.lines:
+                row = agg.setdefault(
+                    l.account_code,
+                    {
+                        "code": l.account_code,
+                        "name": l.account_name,
+                        "type": l.account_type,
+                        "debit": Decimal("0.00"),
+                        "credit": Decimal("0.00"),
+                    },
+                )
+                row["debit"] += l.debit
+                row["credit"] += l.credit
+        return list(agg.values())
+
+    def pnl_and_balance_sheet(self) -> Dict[str, Decimal]:
+        tb = self.trial_balance()
+        income = sum((r["credit"] - r["debit"] for r in tb if r["type"] == "INCOME"), Decimal("0.00"))
+        expense = sum((r["debit"] - r["credit"] for r in tb if r["type"] == "EXPENSE"), Decimal("0.00"))
+        net_profit = income - expense
+
+        assets = sum((r["debit"] - r["credit"] for r in tb if r["type"] == "ASSET"), Decimal("0.00"))
+        liabilities = sum((r["credit"] - r["debit"] for r in tb if r["type"] == "LIABILITY"), Decimal("0.00"))
+        equity = sum((r["credit"] - r["debit"] for r in tb if r["type"] == "EQUITY"), Decimal("0.00"))
+
+        return {
+            "income": money(income),
+            "expense": money(expense),
+            "net_profit": money(net_profit),
+            "assets": money(assets),
+            "liabilities_plus_equity": money(liabilities + equity + net_profit),
+        }
+
+
+def detect_gst_rate(item_name: str, hsn: str, default: float = 18.0) -> Tuple[float, str]:
     code = "".join(ch for ch in (hsn or "") if ch.isdigit())
     for length in (8, 6, 4, 2):
         if len(code) >= length and code[:length] in HSN_GST_MAP:
@@ -67,7 +205,7 @@ def detect_gst_rate(item_name, hsn, default=18.0):
     return default, "Default"
 
 
-def detect_gst_mode(firm_gstin, party_gstin):
+def detect_gst_mode(firm_gstin: str, party_gstin: str) -> Tuple[str, bool]:
     f_code = (firm_gstin or "").strip()[:2]
     p_code = (party_gstin or "").strip()[:2]
     if f_code.isdigit() and p_code.isdigit():
@@ -75,7 +213,7 @@ def detect_gst_mode(firm_gstin, party_gstin):
     return "Intra-State", False
 
 
-def esc_xml(val):
+def esc_xml(val: Any) -> str:
     s = "" if val is None else str(val)
     return (
         s.replace("&", "&amp;")
@@ -89,18 +227,98 @@ def esc_xml(val):
 def get_supabase():
     from supabase import create_client
 
-    url = st.secrets.get("SUPABASE_URL", "")
-    key = st.secrets.get("SUPABASE_KEY", "")
+    url = str(st.secrets.get("SUPABASE_URL", "")).strip()
+    key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
     if not url or not key:
         raise RuntimeError("Secrets mein SUPABASE_URL aur SUPABASE_KEY daalein.")
     return create_client(url, key)
 
 
-def get_owner_upi():
+def get_owner_upi() -> str:
     return str(st.secrets.get("OWNER_UPI_ID", "")).strip()
 
 
-def init_state():
+def build_einvoice_payload(
+    inv_no: str,
+    inv_date: str,
+    seller_gstin: str,
+    buyer_gstin: str,
+    item_name: str,
+    hsn: str,
+    qty: float,
+    rate: float,
+    gst_pct: float,
+) -> Dict[str, Any]:
+    taxable = round(qty * rate, 2)
+    tax_amt = round(taxable * (gst_pct / 100.0), 2)
+    is_inter = (
+        len(seller_gstin) >= 2
+        and len(buyer_gstin) >= 2
+        and seller_gstin[:2] != buyer_gstin[:2]
+    )
+    pos = buyer_gstin[:2] if len(buyer_gstin) >= 2 and buyer_gstin[:2].isdigit() else "09"
+    return {
+        "Version": "1.1",
+        "TranDtls": {"TaxSch": "GST", "SupTyp": "B2B"},
+        "DocDtls": {"Typ": "INV", "No": inv_no or "INV-001", "Dt": inv_date},
+        "SellerDtls": {"Gstin": seller_gstin or "09AAAAA0000A1Z5"},
+        "BuyerDtls": {"Gstin": buyer_gstin or "09BBBBB0000B1Z5", "Pos": pos},
+        "ItemList": [
+            {
+                "SlNo": "1",
+                "PrdDesc": item_name or "Goods",
+                "IsServc": "N",
+                "HsnCd": hsn or "9983",
+                "Qty": qty,
+                "UnitPrice": rate,
+                "TotAmt": taxable,
+                "GstRt": gst_pct,
+                "IgstAmt": tax_amt if is_inter else 0.0,
+                "CgstAmt": round(tax_amt / 2.0, 2) if not is_inter else 0.0,
+                "SgstAmt": round(tax_amt / 2.0, 2) if not is_inter else 0.0,
+                "TotItemVal": round(taxable + tax_amt, 2),
+            }
+        ],
+        "ValDtls": {
+            "AssVal": taxable,
+            "IgstVal": tax_amt if is_inter else 0.0,
+            "CgstVal": round(tax_amt / 2.0, 2) if not is_inter else 0.0,
+            "SgstVal": round(tax_amt / 2.0, 2) if not is_inter else 0.0,
+            "TotInvVal": round(taxable + tax_amt, 2),
+        },
+    }
+
+
+def generate_einvoice_sandbox(payload: Dict[str, Any]) -> Dict[str, Any]:
+    mode = str(st.secrets.get("EINV_MODE", "MOCK")).strip().upper()
+    base_url = str(st.secrets.get("EINV_BASE_URL", "")).strip()
+    api_key = str(st.secrets.get("EINV_API_KEY", "")).strip()
+    bearer = str(st.secrets.get("EINV_BEARER_TOKEN", "")).strip()
+
+    if mode != "SANDBOX" or not base_url:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+        return {
+            "status": "MOCK_GENERATED",
+            "irn": digest,
+            "ack_no": "MOCK-ACK-0001",
+            "signed_qr": f"MOCK_SIGNED_QR|{payload['DocDtls']['No']}|{digest[:16]}",
+        }
+
+    req = urllib.request.Request(
+        url=base_url.rstrip("/") + "/einvoice/generate",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "Authorization": f"Bearer {bearer}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def init_state() -> None:
     st.session_state.setdefault("bill_items", [])
     st.session_state.setdefault("inventory", [])
     st.session_state.setdefault("expenses", [])
@@ -111,11 +329,29 @@ def init_state():
     st.session_state.setdefault("selected_checkout_plan", "Pro")
     st.session_state.setdefault("last_auto_gst_key", "")
     st.session_state.setdefault("gst_pct_input", 18.0)
+    st.session_state.setdefault("last_einvoice", None)
+
+    if "engine" not in st.session_state:
+        eng = AccountingEngine()
+        for code, name, acc_type in [
+            ("1001", "Cash in Hand", "ASSET"),
+            ("1002", "Bank / UPI", "ASSET"),
+            ("1200", "Accounts Receivable", "ASSET"),
+            ("2001", "Accounts Payable", "LIABILITY"),
+            ("2101", "Output GST Payable", "LIABILITY"),
+            ("1301", "Input GST Receivable", "ASSET"),
+            ("3001", "Capital Account", "EQUITY"),
+            ("4001", "Sales Revenue", "INCOME"),
+            ("5001", "Purchases", "EXPENSE"),
+            ("5101", "Operating Expenses", "EXPENSE"),
+        ]:
+            eng.add_account(code, name, acc_type)
+        st.session_state.engine = eng
 
 
-def build_xml(v_type, company, party, b_date, inv_no, total):
+def build_xml(v_type: str, company: str, party: str, b_date: Any, inv_no: str, total: float) -> bytes:
     d = str(b_date).replace("-", "")
-    return (
+    xml = (
         "<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><MESSAGE>"
         f'<VOUCHER TYPE="{esc_xml(v_type)}" ACTION="Create">'
         f"<DATE>{esc_xml(d)}</DATE>"
@@ -125,9 +361,20 @@ def build_xml(v_type, company, party, b_date, inv_no, total):
         "</VOUCHER>"
         "</MESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
     )
+    return xml.encode("utf-8")
 
 
-def build_text(company, gstin, upi, party, p_gst, inv_no, b_date, items, total):
+def build_text(
+    company: str,
+    gstin: str,
+    upi: str,
+    party: str,
+    p_gst: str,
+    inv_no: str,
+    b_date: Any,
+    items: List[Dict[str, Any]],
+    total: float,
+) -> bytes:
     out = [
         f"INVOICE: {inv_no or '-'} | DATE: {b_date}",
         f"FIRM: {company or '-'} | GSTIN: {gstin or '-'} | UPI: {upi or '-'}",
@@ -144,7 +391,7 @@ def build_text(company, gstin, upi, party, p_gst, inv_no, b_date, items, total):
     return "\n".join(out).encode("utf-8")
 
 
-def make_upi_link(upi, name, amt, inv_no):
+def make_upi_link(upi: str, name: str, amt: float, inv_no: str) -> str:
     u = (upi or "").strip()
     if "@" not in u or float(amt) <= 0:
         return ""
@@ -158,7 +405,14 @@ def make_upi_link(upi, name, amt, inv_no):
     return "upi://pay?" + urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
 
 
-def show_qr(upi, name, amt, inv_no, empty_msg="Valid UPI ID daalein.", key_suffix="bill"):
+def show_qr(
+    upi: str,
+    name: str,
+    amt: float,
+    inv_no: str,
+    empty_msg: str = "Valid UPI ID daalein.",
+    key_suffix: str = "bill",
+) -> None:
     link = make_upi_link(upi, name, amt, inv_no)
     if not link:
         st.info(empty_msg)
@@ -183,7 +437,9 @@ def show_qr(upi, name, amt, inv_no, empty_msg="Valid UPI ID daalein.", key_suffi
         st.warning("Offline QR ke liye requirements.txt mein qrcode[pil] zaroori hai.")
 
 
-def bulk_csv(prefix, start, count, b_date, v_type, party, amt):
+def bulk_csv(
+    prefix: str, start: int, count: int, b_date: Any, v_type: str, party: str, amt: float
+) -> bytes:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["invoice_number", "date", "month", "type", "party", "total_amount"])
@@ -196,12 +452,13 @@ def bulk_csv(prefix, start, count, b_date, v_type, party, amt):
 
 init_state()
 
+eng: AccountingEngine = st.session_state.engine
 current_plan = st.session_state.current_plan
 plan_meta = PLAN_CONFIG.get(current_plan, PLAN_CONFIG["Regular"])
 
 st.title("Tax Super GST Pro")
 st.caption(
-    f"Independent GST Billing, Auto-GST, Bulk Export, Offline UPI QR & Plans  |  Active Plan: {current_plan}"
+    f"GST Billing, Auto-GST, Double-Entry Ledger, E-Invoice Sandbox & Plans  |  Active Plan: {current_plan}"
 )
 
 with st.sidebar:
@@ -213,14 +470,24 @@ with st.sidebar:
     st.markdown(f"**Current Plan:** {current_plan}")
     st.caption(f"Bulk Limit: {plan_meta['bulk_limit']:,} rows")
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
+(
+    tab1,
+    tab2,
+    tab3,
+    tab4,
+    tab5,
+    tab6,
+    tab7,
+    tab8,
+) = st.tabs(
     [
         "Billing & Export",
         "Bulk Generator",
         "Inventory",
         "Expenses",
-        "Reports & P&L",
-        "Supabase History",
+        "Ledger & Trial Balance",
+        "E-Invoice Sandbox",
+        "Supabase & Backup",
         "Plans & Upgrade",
     ]
 )
@@ -235,11 +502,10 @@ with tab1:
         p_gst = st.text_input("Party GSTIN", "")
 
         auto_mode, mode_detected = detect_gst_mode(my_gst, p_gst)
-        mode_idx = 0 if auto_mode == "Intra-State" else 1
         mode = st.radio(
             "GST Mode",
             ["Intra-State", "Inter-State"],
-            index=mode_idx,
+            index=0 if auto_mode == "Intra-State" else 1,
             horizontal=True,
         )
         if mode_detected:
@@ -258,7 +524,7 @@ with tab1:
         qty = st.number_input("Qty", min_value=0.0, value=1.0, step=1.0)
         rate = st.number_input("Rate", min_value=0.0, value=0.0, step=1.0)
         gst_pct = st.number_input("GST % (Auto / Editable)", min_value=0.0, step=1.0, key="gst_pct_input")
-        st.caption(f"Auto-GST source: {gst_source} -> {auto_gst_rate:.1f}% (zaroorat ho to edit karein)")
+        st.caption(f"Auto-GST source: {gst_source} -> {auto_gst_rate:.1f}%")
 
         b_add, b_clr = st.columns([2, 1])
         with b_add:
@@ -297,6 +563,8 @@ with tab1:
             t_sgst = sum(x["SGST"] for x in items)
             t_igst = sum(x["IGST"] for x in items)
             g_tot = sum(x["Total"] for x in items)
+            t_taxable = sum(x["Qty"] * x["Rate"] for x in items)
+            t_tax = t_cgst + t_sgst + t_igst
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("CGST", f"Rs. {t_cgst:.2f}")
@@ -304,217 +572,6 @@ with tab1:
             m3.metric("IGST", f"Rs. {t_igst:.2f}")
             m4.metric("Grand Total", f"Rs. {g_tot:.2f}")
 
-            if st.button("Supabase mein Save karein", type="primary", use_container_width=True):
+            if st.button("Post Ledger & Save Supabase", type="primary", use_container_width=True):
                 if not my_company.strip() or not inv_no.strip():
-                    st.warning("Company Name aur Invoice Number zaroori hain.")
-                else:
-                    try:
-                        sb = get_supabase()
-                        f_res = (
-                            sb.table("firms")
-                            .insert(
-                                {
-                                    "name": my_company.strip(),
-                                    "gstin": my_gst.strip(),
-                                    "upi_id": my_upi.strip(),
-                                }
-                            )
-                            .execute()
-                        )
-                        fid = f_res.data[0]["id"]
-                        sb.table("invoices").insert(
-                            {
-                                "firm_id": fid,
-                                "invoice_number": inv_no.strip(),
-                                "total_amount": float(g_tot),
-                            }
-                        ).execute()
-                        m_key = str(b_date)[:7]
-                        st.session_state.session_invoices.append(
-                            {
-                                "Month": m_key,
-                                "Invoice": inv_no.strip(),
-                                "Type": v_type,
-                                "CGST": t_cgst,
-                                "Total": g_tot,
-                            }
-                        )
-                        for r in items:
-                            st.session_state.tax_ledger.append(
-                                {
-                                    "Month": m_key,
-                                    "Item": r["Item"],
-                                    "HSN": r["HSN"] or "-",
-                                    "CGST": r["CGST"],
-                                    "Type": v_type,
-                                }
-                            )
-                        st.success("Supabase mein save ho gaya!")
-                    except Exception as e:
-                        st.error(f"Save error: {e}")
-
-            xml_data = build_xml(v_type, my_company, party, b_date, inv_no, g_tot)
-            txt_data = build_text(
-                my_company, my_gst, my_upi, party, p_gst, inv_no, b_date, items, g_tot
-            )
-            wa_url = "https://wa.me/?text=" + urllib.parse.quote(
-                f"{my_company} Bill {inv_no}: Rs. {g_tot:.2f}"
-            )
-            b1, b2, b3 = st.columns(3)
-            b1.download_button(
-                "XML", xml_data, file_name=f"{inv_no or 'bill'}.xml", use_container_width=True
-            )
-            b2.download_button(
-                "Invoice", txt_data, file_name=f"{inv_no or 'bill'}.txt", use_container_width=True
-            )
-            b3.link_button("WhatsApp", wa_url, use_container_width=True)
-
-            st.divider()
-            st.caption("Customer Payment QR (seedha user ki sidebar UPI ID par jayega)")
-            show_qr(
-                my_upi,
-                my_company,
-                g_tot,
-                inv_no,
-                empty_msg="Sidebar mein valid UPI ID (jaise firm@upi) daalein.",
-                key_suffix="customer_bill",
-            )
-        else:
-            st.info("Item add karein.")
-
-with tab2:
-    max_bulk = plan_meta["bulk_limit"]
-    st.info(
-        f"Active Plan: **{current_plan}** — Max Bulk Limit: **{max_bulk:,}** records. "
-        "Upgrade ke liye **Plans & Upgrade** tab dekhein."
-    )
-
-    c1, c2, c3, c4 = st.columns(4)
-    prefix = c1.text_input("Prefix", "INV")
-    start = c2.number_input("Start", min_value=1, value=1, step=1)
-    default_count = min(1000, max_bulk)
-    count = c3.number_input(
-        "Count", min_value=1, max_value=max_bulk, value=default_count, step=100
-    )
-    amt = c4.number_input("Amount", min_value=0.0, value=100.0, step=10.0)
-
-    csv_data = bulk_csv(prefix, start, count, datetime.date.today(), "Sales", "Bulk", amt)
-    st.download_button(
-        "Download CSV", csv_data, file_name="bulk_invoices.csv", mime="text/csv"
-    )
-
-    batch_size = st.number_input(
-        "Batch Size (Max 500)", min_value=1, max_value=500, value=200, step=50
-    )
-    if st.button("Push Batch to Supabase"):
-        if not my_company.strip():
-            st.warning("Sidebar mein Company Name daalein.")
-        else:
-            try:
-                sb = get_supabase()
-                f_res = (
-                    sb.table("firms")
-                    .insert(
-                        {
-                            "name": my_company.strip(),
-                            "gstin": my_gst.strip(),
-                            "upi_id": my_upi.strip(),
-                        }
-                    )
-                    .execute()
-                )
-                fid = f_res.data[0]["id"]
-                rows = [
-                    {
-                        "firm_id": fid,
-                        "invoice_number": f"{prefix.strip() or 'INV'}-{int(start) + i:06d}",
-                        "total_amount": float(amt),
-                    }
-                    for i in range(int(batch_size))
-                ]
-                sb.table("invoices").insert(rows).execute()
-                st.success(f"{int(batch_size)} records Supabase mein save ho gaye!")
-            except Exception as e:
-                st.error(f"Batch save error: {e}")
-
-with tab3:
-    c1, c2, c3, c4 = st.columns(4)
-    n = c1.text_input("Stock Name", key="sn")
-    h = c2.text_input("Stock HSN", key="sh")
-    r = c3.number_input("Stock Rate", min_value=0.0, value=0.0, key="sr")
-    s = c4.number_input("Stock Qty", min_value=0.0, value=0.0, key="ss")
-    if st.button("Add Stock") and n.strip():
-        st.session_state.inventory.append(
-            {"Name": n.strip(), "HSN": h.strip(), "Rate": r, "Stock": s}
-        )
-        st.rerun()
-    if st.session_state.inventory:
-        st.dataframe(st.session_state.inventory, use_container_width=True)
-
-with tab4:
-    c1, c2 = st.columns(2)
-    cat = c1.selectbox("Category", ["Rent", "Salary", "Electricity", "Transport", "Other"])
-    e_amt = c2.number_input("Expense Amount", min_value=0.0, value=0.0, step=10.0)
-    if st.button("Save Expense") and e_amt > 0:
-        st.session_state.expenses.append(
-            {"Date": str(datetime.date.today()), "Category": cat, "Amount": e_amt}
-        )
-        st.rerun()
-    if st.session_state.expenses:
-        st.dataframe(st.session_state.expenses, use_container_width=True)
-
-with tab5:
-    sales = sum(x["Total"] for x in st.session_state.session_invoices if x["Type"] == "Sales")
-    exp = sum(x["Amount"] for x in st.session_state.expenses)
-    k1, k2, k3 = st.columns(3)
-    k1.metric("Sales", f"Rs. {sales:.2f}")
-    k2.metric("Expenses", f"Rs. {exp:.2f}")
-    k3.metric("Net P&L", f"Rs. {sales - exp:.2f}")
-
-    months = sorted({x["Month"] for x in st.session_state.tax_ledger})
-    if months:
-        m_sel = st.selectbox("Month", months)
-        grouped = {}
-        for row in st.session_state.tax_ledger:
-            if row["Month"] == m_sel and row["Type"] == "Sales":
-                k = (row["Item"], row["HSN"])
-                grouped[k] = grouped.get(k, 0.0) + row["CGST"]
-        st.table([{"Item": k[0], "HSN": k[1], "CGST": v} for k, v in grouped.items()])
-
-with tab6:
-    if st.button("Refresh Records"):
-        try:
-            sb = get_supabase()
-            st.subheader("Firms")
-            st.dataframe(sb.table("firms").select("*").execute().data, use_container_width=True)
-            st.subheader("Invoices")
-            st.dataframe(
-                sb.table("invoices").select("*").execute().data, use_container_width=True
-            )
-        except Exception as e:
-            st.error(f"Load error: {e}")
-
-with tab7:
-    st.subheader("Plans & Upgrade")
-    st.caption(
-        "Customer bills ka UPI QR user ke account mein jaata hai; plan upgrade ka payment sirf aapke OWNER_UPI_ID (secrets) par."
-    )
-
-    plan_cards = [
-        ("Regular", "Rs. 0 / mo", "Billing, GST, QR, bulk up to 500"),
-        ("Pro", "Rs. 499 / mo", "Bulk up to 10,000 + XML & exports"),
-        ("Pro Plus", "Rs. 999 / mo", "Bulk up to 50,000 + P&L reports"),
-        ("Infinity", "Rs. 1,999 / mo", "Bulk up to 1,00,000 + full access"),
-    ]
-    cols = st.columns(4)
-    for col, (p_name, p_price, p_desc) in zip(cols, plan_cards):
-        meta = PLAN_CONFIG[p_name]
-        with col:
-            with st.container(border=True):
-                st.caption(meta["tag"])
-                st.markdown(f"### {p_name}")
-                st.markdown(f"**{p_price}**")
-                st.write(p_desc)
-                if p_name == "Regular":
-                    if st.button("Activate Regular", key="btn_regular", use_container_width=True):
-                        st.session_state.current_plan = "Regular"
+                    st.warning("Company Name aur Invoice Nu
