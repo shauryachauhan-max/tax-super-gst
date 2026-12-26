@@ -1,4 +1,12 @@
 import streamlit as st
+from supabase import create_client
+
+@st.cache_resource
+def get_supabase():
+    return create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"],
+    )
 import datetime
 import urllib.request
 import urllib.parse
@@ -20,9 +28,9 @@ with st.sidebar:
         st.markdown("👉 **[₹299/महीना में Pro Key खरीदें](https://razorpay.com)**")
     st.divider()
     st.header("🏢 आपकी फर्म")
-    my_company = st.text_input("फर्म का नाम", "अग्रवाल ट्रेडर्स, आगरा")
-    my_gst = st.text_input("आपका GSTIN", "09AABCU9603R1ZM")
-    my_upi = st.text_input("आपकी UPI ID", "agrawaltraders@upi")
+    my_company = st.text_input("फर्म का नाम", "MY_COMPANY")
+    my_gst = st.text_input("आपका GSTIN", "MY_GST")
+    my_upi = st.text_input("आपकी UPI ID", "MY_UPI")
     voucher_type = st.selectbox("वाउचर प्रकार", ["Sales", "Purchase"])
     tally_url = st.text_input("ERP/XML Port URL", "http://localhost:9000")
 
@@ -130,7 +138,29 @@ with tab1:
             xml_out = build_erp_xml(single_v, voucher_type)
             pdf_out = make_pdf(my_gst, party_name, party_gst, invoice_no, str(bill_date), irn_no, st.session_state.tally_items)
             wa_msg = urllib.parse.quote(f"नमस्ते {party_name}, {my_company} से आपका बिल {invoice_no} (₹{g_tot:.2f}) तैयार है। UPI: {my_upi}")
-            
+            if st.button("Supabase mein Save karein"):
+    try:
+        sb = get_supabase()
+
+        firm_res = sb.table("firms").insert({
+            "name": my_company,
+            "gstin": my_gst,
+            "upi_id": my_upi,
+        }).execute()
+
+        firm_id = firm_res.data[0]["id"]
+        inv_num = inv_no if "inv_no" in globals() else "INV-2026-02"
+        inv_total = float(globals().get("Tot", 0.0) or 0.0)
+
+        sb.table("invoices").insert({
+            "firm_id": firm_id,
+            "invoice_number": inv_num,
+            "total_amount": inv_total,
+        }).execute()
+
+        st.success("Data Supabase mein save ho gaya!")
+    except Exception as e:
+        st.error(f"Save error: {e}")
             b1, b2, b3, b4 = st.columns(4)
             if b1.button("🚀 Direct Tally"):
                 ok, _ = push_to_tally(xml_out, tally_url)
