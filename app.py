@@ -133,7 +133,9 @@ inc, exp, np, ast, lia_eq = eng.stmt()
 st.markdown(f"<div class='hero'><h2 style='margin:0'>Tax Super GST Pro</h2><div>Plan: <b>{plan}</b> | Bulk Limit: <b>{limit:,}</b></div></div>", unsafe_allow_html=True)
 with st.expander("Firm Profile & UPI", expanded=False):
     f1, f2, f3 = st.columns(3)
-    firm = f1.text_input("Company", DEFAULT_FIRM); fgst = f2.text_input("GSTIN", DEFAULT_GSTIN); fupi = f3.text_input("UPI", DEFAULT_UPI)
+    firm = f1.text_input("Company", DEFAULT_FIRM, key="firm_name")
+    fgst = f2.text_input("GSTIN", DEFAULT_GSTIN, key="firm_gst")
+    fupi = f3.text_input("UPI", DEFAULT_UPI, key="firm_upi")
     if fgst and not valid_gst(fgst): st.caption("GSTIN format check karein.")
 
 for col, lbl, val in zip(st.columns(4), ["Income", "Expense", "Net Profit", "Vouchers"], [f"Rs. {inc}", f"Rs. {exp}", f"Rs. {np}", str(len(eng.vouchers))]):
@@ -143,26 +145,32 @@ t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs(["Billing", "Bulk CSV", "Parties", 
 
 with t1:
     c1, c2, c3, c4 = st.columns(4)
-    inv = c1.text_input("Invoice No", "INV-001"); vtype = c2.selectbox("Type", ["SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE"])
-    party = c3.text_input("Party", "Cash"); pgst = c4.text_input("Party GSTIN", "")
-    rcm = st.checkbox("RCM"); mode = st.selectbox("Mode", ["Intra-State", "Inter-State"], index=0 if gst_mode(fgst, pgst) == "Intra-State" else 1)
+    inv = c1.text_input("Invoice No", "INV-001", key="b_inv")
+    vtype = c2.selectbox("Type", ["SALES", "PURCHASE", "CREDIT_NOTE", "DEBIT_NOTE"], key="b_vtype")
+    party = c3.text_input("Party", "Cash", key="b_party")
+    pgst = c4.text_input("Party GSTIN", "", key="b_pgst")
+    rcm = st.checkbox("RCM", key="b_rcm")
+    mode = st.selectbox("Mode", ["Intra-State", "Inter-State"], index=0 if gst_mode(fgst, pgst) == "Intra-State" else 1, key="b_mode")
     i1, i2, i3, i4 = st.columns(4)
-    iname = i1.text_input("Item", ""); hsn = i2.text_input("HSN", ""); qty = i3.number_input("Qty", 0.0, value=1.0); rate = i4.number_input("Rate", 0.0, value=0.0)
+    iname = i1.text_input("Item", "", key="b_item")
+    hsn = i2.text_input("HSN", "", key="b_hsn")
+    qty = i3.number_input("Qty", 0.0, value=1.0, key="b_qty")
+    rate = i4.number_input("Rate", 0.0, value=0.0, key="b_rate")
     gk = f"{iname.lower()}|{hsn}"
     if st.session_state.get("gst_key", "") != gk: st.session_state["gst_key"] = gk; st.session_state["gst_box"] = gst_rate(iname, hsn)
     gp = st.number_input("GST %", 0.0, key="gst_box")
     b1, b2 = st.columns([2, 1])
-    if b1.button("Add Item", type="primary", use_container_width=True) and iname.strip() and qty > 0:
+    if b1.button("Add Item", type="primary", use_container_width=True, key="b_add") and iname.strip() and qty > 0:
         base, cg, sg, ig, tot = calc_tax(qty, rate, gp, mode, rcm)
         st.session_state["items"].append({"Item": iname, "HSN": hsn, "Qty": qty, "Rate": rate, "Taxable": float(base), "CGST": float(cg), "SGST": float(sg), "IGST": float(ig), "Total": float(tot)})
         st.rerun()
-    if b2.button("Clear", use_container_width=True): st.session_state["items"] = []; st.rerun()
+    if b2.button("Clear", use_container_width=True, key="b_clr"): st.session_state["items"] = []; st.rerun()
     items = st.session_state.get("items", [])
     if items:
         st.table(items)
         tot = money(sum(x["Total"] for x in items)); base = money(sum(x["Taxable"] for x in items)); tax = money(sum(x["CGST"] + x["SGST"] + x["IGST"] for x in items))
         st.metric("Grand Total", f"Rs. {tot}")
-        if st.button("Post Ledger", type="primary", use_container_width=True):
+        if st.button("Post Ledger", type="primary", use_container_width=True, key="b_post"):
             lines = [Line("1200", "Receivable", "ASSET", dr=tot), Line("4001", "Sales", "INCOME", cr=base), Line("2101", "GST Out", "LIABILITY", cr=tax)] if vtype in ("SALES", "DEBIT_NOTE") else [Line("5001", "Purchase", "EXPENSE", dr=base), Line("1301", "GST In", "ASSET", dr=tax), Line("2001", "Payable", "LIABILITY", cr=tot)]
             try:
                 eng.post(Voucher(inv, vtype, str(datetime.date.today()), party=party, lines=lines))
@@ -178,36 +186,36 @@ with t1:
                     st.success("Supabase saved!")
                 except Exception as e: st.info(f"Supabase: {e}")
         xml = f"<ENVELOPE><VOUCHER TYPE='{vtype}'><NUMBER>{inv}</NUMBER><PARTY>{party}</PARTY><AMOUNT>{tot}</AMOUNT></VOUCHER></ENVELOPE>"
-        st.download_button("XML", xml.encode(), f"{inv}.xml")
-        st.download_button("TXT", f"{firm} | {inv} | Rs. {tot}".encode(), f"{inv}.txt")
+        st.download_button("XML", xml.encode(), f"{inv}.xml", key="dl_xml")
+        st.download_button("TXT", f"{firm} | {inv} | Rs. {tot}".encode(), f"{inv}.txt", key="dl_txt")
         st.link_button("WhatsApp", "https://wa.me/?text=" + urllib.parse.quote(f"{firm} Bill {inv}: Rs. {tot}"))
         show_qr(fupi, firm, tot, inv, "qr_bill")
 
 with t2:
     c1, c2, c3 = st.columns(3)
-    pfx = c1.text_input("Prefix", "INV"); stt = c2.number_input("Start", 1, value=1); cnt = c3.number_input("Rows", 1, limit, min(500, limit))
-    amt = st.number_input("Amount", 0.0, value=100.0)
+    pfx = c1.text_input("Prefix", "INV", key="csv_pfx"); stt = c2.number_input("Start", 1, value=1, key="csv_stt"); cnt = c3.number_input("Rows", 1, limit, min(500, limit), key="csv_cnt")
+    amt = st.number_input("Amount", 0.0, value=100.0, key="csv_amt")
     buf = io.StringIO(); w = csv.writer(buf); w.writerow(["invoice", "date", "amount"])
     for i in range(int(cnt)): w.writerow([f"{pfx}-{int(stt)+i:06d}", str(datetime.date.today()), f"{amt:.2f}"])
-    st.download_button("Download CSV", buf.getvalue().encode(), "bulk.csv", "text/csv")
+    st.download_button("Download CSV", buf.getvalue().encode(), "bulk.csv", "text/csv", key="dl_bulk")
 
 with t3:
     p1, p2, p3 = st.columns(3)
-    pn = p1.text_input("Party"); pk = p2.selectbox("Type", ["CUSTOMER", "SUPPLIER", "BOTH"]); pl = p3.number_input("Limit", 0.0)
-    if st.button("Save Party"): eng.add_party(pn, pk, pgst, pl); st.rerun()
+    pn = p1.text_input("Party", key="p_name"); pk = p2.selectbox("Type", ["CUSTOMER", "SUPPLIER", "BOTH"], key="p_type"); pl = p3.number_input("Limit", 0.0, key="p_lim")
+    if st.button("Save Party", key="p_save"): eng.add_party(pn, pk, pgst, pl); st.rerun()
     st.table([{"Party": k, **v} for k, v in eng.parties.items()])
     st.table(eng.ageing())
 
 with t4:
     s1, s2, s3 = st.columns(3)
-    sn = s1.text_input("Item"); sq = s2.number_input("Qty", 0.0); sr = s3.number_input("Rate", 0.0)
-    if st.button("Add Stock") and sn.strip(): st.session_state["stock"].append({"Item": sn, "Qty": sq, "Rate": sr}); st.rerun()
+    sn = s1.text_input("Item", key="s_item"); sq = s2.number_input("Qty", 0.0, key="s_qty"); sr = s3.number_input("Rate", 0.0, key="s_rate")
+    if st.button("Add Stock", key="s_add") and sn.strip(): st.session_state["stock"].append({"Item": sn, "Qty": sq, "Rate": sr}); st.rerun()
     st.table([x for x in st.session_state["stock"] if x["Qty"] <= 5] or st.session_state["stock"])
 
 with t5:
     e1, e2, e3 = st.columns(3)
-    cat = e1.selectbox("Category", ["Rent", "Salary", "Electricity", "Transport"]); ea = e2.number_input("Amount", 0.0); td = e3.number_input("TDS %", 0.0)
-    if st.button("Post Expense") and ea > 0:
+    cat = e1.selectbox("Category", ["Rent", "Salary", "Electricity", "Transport"], key="e_cat"); ea = e2.number_input("Amount", 0.0, key="e_amt"); td = e3.number_input("TDS %", 0.0, key="e_tds")
+    if st.button("Post Expense", key="e_post") and ea > 0:
         tv = money(Decimal(str(ea)) * Decimal(str(td)) / Decimal("100"))
         eng.post(Voucher(f"EXP-{len(eng.vouchers)+1}", "PAYMENT", str(datetime.date.today()), lines=[Line("5101", cat, "EXPENSE", dr=money(ea)), Line("1002", "Bank", "ASSET", cr=money(ea) - tv), Line("2201", "TDS", "LIABILITY", cr=tv)]))
         st.session_state["exp"].append({"Category": cat, "Amount": ea, "TDS": float(tv)}); st.rerun()
@@ -216,31 +224,31 @@ with t5:
 with t6:
     st.caption(f"Assets: Rs. {ast} | Liabilities+Equity+P&L: Rs. {lia_eq}")
     st.table([{"Code": x["Code"], "Account": x["Account"], "Type": x["Type"], "Debit": float(x["Debit"]), "Credit": float(x["Credit"])} for x in eng.tb()])
-    cno = st.text_input("Cancel Voucher No", "")
-    if st.button("Cancel Voucher") and cno.strip(): eng.cancel(cno.strip()); st.rerun()
+    cno = st.text_input("Cancel Voucher No", "", key="v_cancel_no")
+    if st.button("Cancel Voucher", key="v_cancel_btn") and cno.strip(): eng.cancel(cno.strip()); st.rerun()
     st.table(eng.audit)
 
 with t7:
     buf = io.StringIO(); w = csv.writer(buf); w.writerow(["invoice", "date", "party", "gstin", "taxable", "cgst", "sgst", "igst", "total"])
     for r in st.session_state["inv_rows"]: w.writerow([r["Invoice"], r["Date"], r["Party"], r["GSTIN"], r["Taxable"], r["CGST"], r["SGST"], r["IGST"], r["Total"]])
-    st.download_button("GSTR-1 CSV", buf.getvalue().encode(), "gstr1.csv", "text/csv")
+    st.download_button("GSTR-1 CSV", buf.getvalue().encode(), "gstr1.csv", "text/csv", key="dl_gstr1")
     bk = json.dumps({"plan": plan, "inv_rows": st.session_state["inv_rows"], "stock": st.session_state["stock"], "exp": st.session_state["exp"], "audit": eng.audit}, default=str, indent=2).encode()
-    st.download_button("Backup JSON", bk, "backup.json", "application/json")
-    stmt = st.text_area("Bank Statement / UTRs", "")
+    st.download_button("Backup JSON", bk, "backup.json", "application/json", key="dl_bk")
+    stmt = st.text_area("Bank Statement / UTRs", "", key="bank_stmt")
     found = set(re.findall(r"[A-Za-z0-9]{6,24}", stmt))
     st.table([{"UTR": r.get("UTR", ""), "Matched": r.get("UTR", "") in found} for r in st.session_state["reqs"] if r.get("UTR")])
     st.code(SQL, language="sql")
 
 with t8:
-    inv_e = st.text_input("IRN Invoice", "INV-001")
-    if st.button("Generate IRN"):
+    inv_e = st.text_input("IRN Invoice", "INV-001", key="irn_inv")
+    if st.button("Generate IRN", key="irn_gen"):
         try: eng.gen_irn(inv_e, fgst, 1000)
         except Exception as e: st.error(str(e))
-    if st.button("Cancel IRN") and inv_e in eng.irns: eng.irns[inv_e]["Status"] = "CANCELLED"
+    if st.button("Cancel IRN", key="irn_can") and inv_e in eng.irns: eng.irns[inv_e]["Status"] = "CANCELLED"
     st.table(list(eng.irns.values()))
 
 with t9:
-    sel = st.selectbox("Plan", list(PLANS.keys())); utr = st.text_input("UTR", "")
-    if st.button("Activate Plan"): st.session_state["plan"] = sel; st.session_state["reqs"].append({"Plan": sel, "Amount": PLANS[sel][0], "UTR": utr or "PENDING"}); st.rerun()
+    sel = st.selectbox("Plan", list(PLANS.keys()), key="pl_sel"); utr = st.text_input("UTR", "", key="pl_utr")
+    if st.button("Activate Plan", key="pl_act"): st.session_state["plan"] = sel; st.session_state["reqs"].append({"Plan": sel, "Amount": PLANS[sel][0], "UTR": utr or "PENDING"}); st.rerun()
     if PLANS[sel][0] > 0: show_qr(sec("OWNER_UPI_ID"), "Tax Super GST Pro", PLANS[sel][0], f"PLAN-{sel}", "qr_plan")
     st.table(st.session_state["reqs"])
