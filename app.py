@@ -1,11 +1,15 @@
+import csv
 import datetime
+import io
 import urllib.parse
+import requests
 import streamlit as st
 from supabase import create_client
 
 st.set_page_config(page_title="Tax Super GST Pro", layout="wide")
 
 
+# -------------------- SUPABASE --------------------
 @st.cache_resource
 def get_supabase():
     url = st.secrets["SUPABASE_URL"]
@@ -13,313 +17,174 @@ def get_supabase():
     return create_client(url, key)
 
 
+# -------------------- SESSION STATE --------------------
 def init_state():
-    st.session_state.setdefault("tally_items", [])
+    st.session_state.setdefault("bill_items", [])
     st.session_state.setdefault("inventory", [])
     st.session_state.setdefault("expenses", [])
     st.session_state.setdefault("session_invoices", [])
+    st.session_state.setdefault("tax_ledger", [])
 
 
-def build_erp_xml(vouchers, voucher_type, company_name, party_name):
-    blocks = []
-    for v in vouchers:
-        date_str = str(v["date"]).replace("-", "")
-        inv_no = str(v["invoice_no"])
-        amt = float(v.get("total", 0.0))
-        blocks.append(
-            "<TALLYMESSAGE>\n"
-            f'  <VOUCHER ACTION="Create" VCHTYPE="{voucher_type}">\n'
-            f"    <DATE>{date_str}</DATE>\n"
-            f"    <VOUCHERNUMBER>{inv_no}</VOUCHERNUMBER>\n"
-            f"    <PARTYLEDGERNAME>{party_name}</PARTYLEDGERNAME>\n"
-            f"    <COMPANYNAME>{company_name}</COMPANYNAME>\n"
-            f"    <AMOUNT>{amt:.2f}</AMOUNT>\n"
-            "  </VOUCHER>\n"
-            "</TALLYMESSAGE>"
+# -------------------- HELPERS --------------------
+def _xml_escape(val: str) -> str:
+    return (
+        str(val or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
+
+
+def build_import_xml(voucher_type, company_name, party_name, bill_date, invoice_no, total_amt):
+    date_str = str(bill_date).replace("-", "")
+    safe_company = _xml_escape(company_name or "Firm")
+    safe_party = _xml_escape(party_name or "Cash")
+    safe_inv = _xml_escape(invoice_no or "INV")
+    safe_type = _xml_escape(voucher_type or "Sales")
+    return (
+        "<ENVELOPE>\n"
+        "  <HEADER>\n"
+        "    <REQUEST>Import Data</REQUEST>\n"
+        "  </HEADER>\n"
+        "  <BODY>\n"
+        "    <IMPORTDATA>\n"
+        "      <REQUESTDESC>\n"
+        "        <REPORTNAME>Vouchers</REPORTNAME>\n"
+        "        <STATICVARIABLES>\n"
+        f"          <CURRENTCOMPANY>{safe_company}</CURRENTCOMPANY>\n"
+        "        </STATICVARIABLES>\n"
+        "      </REQUESTDESC>\n"
+        "      <REQUESTDATA>\n"
+        "        <MESSAGE>\n"
+        f'          <VOUCHER TYPE="{safe_type}" ACTION="Create">\n'
+        f"            <DATE>{date_str}</DATE>\n"
+        f"            <VOUCHERNUMBER>{safe_inv}</VOUCHERNUMBER>\n"
+        f"            <PARTYNAME>{safe_party}</PARTYNAME>\n"
+        f"            <AMOUNT>-{float(total_amt):.2f}</AMOUNT>\n"
+        "          </VOUCHER>\n"
+        "        </MESSAGE>\n"
+        "      </REQUESTDATA>\n"
+        "    </IMPORTDATA>\n"
+        "  </BODY>\n"
+        "</ENVELOPE>"
+    )
+
+
+def send_xml_to_endpoint(endpoint_url: str, xml_text: str):
+    url = (endpoint_url or "").strip()
+    if not url:
+        return False, "Endpoint URL khali hai (sidebar mein URL daalein)."
+    try:
+        resp = requests.post(
+            url,
+            data=xml_text.encode("utf-8"),
+            headers={"Content-Type": "application/xml; charset=utf-8"},
+            timeout=8,
         )
-    return "<ENVELOPE>\n" + "\n".join(blocks) + "\n</ENVELOPE>"
+        if 200 <= resp.status_code < 300:
+            return True, f"Server response {resp.status_code}: Data bhej diya gaya."
+        return False, f"Server ne reject kiya (HTTP {resp.status_code})."
+    except requests.exceptions.ConnectionError:
+        return False, "Connection nahi ho paaya. Cloud app se localhost nahi chalta; LAN IP ya tunnel URL chahiye."
+    except Exception as e:
+        return False, f"Push error: {e}"
 
 
-def build_invoice_text(company, gstin, upi_id, party, party_gst, inv_no, bill_date, items, grand_total):
+def build_invoice_text(company, gstin, upi_id, party, party_gst, inv_no, bill_date, items, grand_total, upi_link=""):
     lines = [
-        "=" * 48,
+        "=" * 54,
         f"TAX INVOICE - {company or 'FIRM'}",
         f"GSTIN: {gstin or '-'} | UPI: {upi_id or '-'}",
-        "=" * 48,
+        "=" * 54,
         f"Invoice No : {inv_no}",
         f"Date       : {bill_date}",
         f"Party      : {party or '-'} (GSTIN: {party_gst or '-'})",
-        "-" * 48,
+        "-" * 54,
     ]
     for idx, row in enumerate(items, start=1):
         lines.append(
             f"{idx}. {row['Item']} | HSN: {row['HSN'] or '-'} | "
             f"Qty: {row['Qty']} | Rate: {row['Rate']:.2f} | "
-            f"Disc: {row['Discount']:.2f} | Tax: {row['Tax']:.2f} | Total: {row['Total']:.2f}"
+            f"Disc: {row['Discount']:.2f} | CGST: {row['CGST']:.2f} | "
+            f"SGST: {row['SGST']:.2f} | IGST: {row['IGST']:.2f} | Total: {row['Total']:.2f}"
         )
-    lines.extend(["-" * 48, f"GRAND TOTAL: Rs. {grand_total:.2f}", "=" * 48])
+    lines.extend(["-" * 54, f"GRAND TOTAL: Rs. {grand_total:.2f}"])
+    if upi_link:
+        lines.append(f"UPI PAY LINK: {upi_link}")
+    lines.append("=" * 54)
     return "\n".join(lines).encode("utf-8")
 
 
-def push_to_tally(xml_data, tally_url):
-    if not tally_url or not xml_data:
-        return False, "Missing Tally URL or XML"
-    return True, "Prepared for Tally"
+def build_upi_link(upi_id: str, payee_name: str, amount: float, invoice_no: str) -> str:
+    clean_upi = (upi_id or "").strip()
+    if "@" not in clean_upi:
+        return ""
+    params = {
+        "pa": clean_upi,
+        "pn": (payee_name or "Firm").strip(),
+        "am": f"{float(amount):.2f}",
+        "cu": "INR",
+        "tn": (invoice_no or "INV").strip(),
+    }
+    return "upi://pay?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
 
-init_state()
-st.title("Tax Super GST Pro")
+def render_upi_qr_block(upi_id: str, payee_name: str, amount: float, invoice_no: str):
+    clean_upi = (upi_id or "").strip()
+    if not clean_upi:
+        st.info("QR code dekhne ke liye sidebar mein UPI ID daalein.")
+        return
 
-with st.sidebar:
-    st.header("Firm Details")
-    my_company = st.text_input("Company Name", value="")
-    my_gst = st.text_input("Firm GSTIN", value="")
-    my_upi = st.text_input("UPI ID", value="")
-    tally_url = st.text_input("Tally URL", value="http://localhost:9000")
+    upi_link = build_upi_link(clean_upi, payee_name, amount, invoice_no)
+    if not upi_link:
+        st.warning("UPI ID sahi nahi lag rahi (example: name@okicici ya 9876543210@ybl).")
+        return
 
-tab_bill, tab_inv, tab_exp, tab_rep, tab_cloud = st.tabs(
-    ["Billing & Tally", "Inventory", "Expenses", "Reports & P&L", "Supabase History"]
-)
+    qr_bytes = None
+    source_label = "Offline QR"
+    try:
+        import qrcode
 
-with tab_bill:
-    left, right = st.columns([1, 1.35])
-
-    with left:
-        st.subheader("Invoice & Party")
-        c1, c2 = st.columns(2)
-        invoice_no = c1.text_input("Invoice Number", value="")
-        bill_date = c2.date_input("Bill Date", value=datetime.date.today())
-
-        c3, c4 = st.columns(2)
-        voucher_type = c3.selectbox("Voucher Type", ["Sales", "Purchase", "Debit Note", "Credit Note"])
-        gst_mode = c4.radio("GST Mode", ["Intra-State (CGST+SGST)", "Inter-State (IGST)"], horizontal=True)
-
-        party_name = st.text_input("Party Name", value="")
-        party_gst = st.text_input("Party GSTIN", value="")
-
-        st.divider()
-        st.subheader("Add Item")
-        inv_options = ["Custom"] + [x["name"] for x in st.session_state.inventory]
-        selected_inv = st.selectbox("From Inventory", inv_options)
-
-        base_hsn, base_rate, base_gst = "", 0.0, 18.0
-        if selected_inv != "Custom":
-            found = next((x for x in st.session_state.inventory if x["name"] == selected_inv), None)
-            if found:
-                base_hsn, base_rate, base_gst = found["hsn"], found["rate"], found["gst"]
-
-        item_name = st.text_input("Item Name", value="" if selected_inv == "Custom" else selected_inv)
-        i1, i2, i3 = st.columns(3)
-        hsn = i1.text_input("HSN/SAC", value=base_hsn)
-        qty = i2.number_input("Qty", min_value=0.0, value=1.0, step=1.0)
-        rate = i3.number_input("Rate", min_value=0.0, value=float(base_rate), step=1.0)
-
-        i4, i5 = st.columns(2)
-        disc_pct = i4.number_input("Discount %", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
-        gst_pct = i5.number_input("GST %", min_value=0.0, value=float(base_gst), step=1.0)
-
-        if st.button("Add Item", use_container_width=True):
-            if not item_name.strip() or qty <= 0:
-                st.warning("Item name aur valid Qty daalein.")
-            else:
-                gross = qty * rate
-                disc_amt = gross * (disc_pct / 100.0)
-                taxable = gross - disc_amt
-                tax_amt = taxable * (gst_pct / 100.0)
-                cgst = sgst = igst = 0.0
-                if gst_mode.startswith("Intra"):
-                    cgst = sgst = tax_amt / 2.0
-                else:
-                    igst = tax_amt
-                total = taxable + tax_amt
-
-                st.session_state.tally_items.append(
-                    {
-                        "Item": item_name.strip(),
-                        "HSN": hsn.strip(),
-                        "Qty": qty,
-                        "Rate": rate,
-                        "Discount": disc_amt,
-                        "Taxable": taxable,
-                        "CGST": cgst,
-                        "SGST": sgst,
-                        "IGST": igst,
-                        "Tax": tax_amt,
-                        "Total": total,
-                    }
-                )
-                if selected_inv != "Custom" and voucher_type == "Sales":
-                    for row in st.session_state.inventory:
-                        if row["name"] == selected_inv:
-                            row["stock"] = max(0.0, row["stock"] - qty)
-                st.rerun()
-
-    with right:
-        st.subheader("Live Bill")
-        items = st.session_state.tally_items
-        if items:
-            st.dataframe(items, use_container_width=True)
-
-            t_taxable = sum(x["Taxable"] for x in items)
-            t_cgst = sum(x["CGST"] for x in items)
-            t_sgst = sum(x["SGST"] for x in items)
-            t_igst = sum(x["IGST"] for x in items)
-            t_tax = t_cgst + t_sgst + t_igst
-            g_tot = sum(x["Total"] for x in items)
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Taxable", f"Rs. {t_taxable:.2f}")
-            m2.metric("Total GST", f"Rs. {t_tax:.2f}")
-            m3.metric("Grand Total", f"Rs. {g_tot:.2f}")
-
-            if st.button("Clear Items"):
-                st.session_state.tally_items = []
-                st.rerun()
-
-            single_v = [{"date": str(bill_date), "invoice_no": invoice_no, "total": g_tot}]
-            xml_out = build_erp_xml(single_v, voucher_type, my_company, party_name)
-            doc_out = build_invoice_text(
-                my_company, my_gst, my_upi, party_name, party_gst, invoice_no, bill_date, items, g_tot
-            )
-
-            upi_link = ""
-            if my_upi.strip():
-                upi_link = (
-                    f"upi://pay?pa={urllib.parse.quote(my_upi.strip())}"
-                    f"&pn={urllib.parse.quote(my_company.strip() or 'Firm')}"
-                    f"&am={g_tot:.2f}&cu=INR&tn={urllib.parse.quote(invoice_no.strip() or 'INV')}"
-                )
-
-            wa_text = (
-                f"Namaste {party_name}, {my_company} se bill {invoice_no} - Rs. {g_tot:.2f}"
-                + (f"\nUPI: {upi_link}" if upi_link else "")
-            )
-            wa_msg = urllib.parse.quote(wa_text)
-
-            if st.button("Supabase mein Save karein", type="primary", use_container_width=True):
-                if not my_company.strip() or not invoice_no.strip():
-                    st.warning("Save karne se pehle Company Name aur Invoice Number daalein.")
-                else:
-                    try:
-                        sb = get_supabase()
-                        firm_res = (
-                            sb.table("firms")
-                            .insert(
-                                {
-                                    "name": my_company.strip(),
-                                    "gstin": my_gst.strip(),
-                                    "upi_id": my_upi.strip(),
-                                }
-                            )
-                            .execute()
-                        )
-                        firm_id = firm_res.data[0]["id"]
-
-                        sb.table("invoices").insert(
-                            {
-                                "firm_id": firm_id,
-                                "invoice_number": invoice_no.strip(),
-                                "total_amount": float(g_tot),
-                            }
-                        ).execute()
-
-                        st.session_state.session_invoices.append(
-                            {
-                                "Date": str(bill_date),
-                                "Invoice": invoice_no.strip(),
-                                "Party": party_name.strip(),
-                                "Type": voucher_type,
-                                "Tax": t_tax,
-                                "Total": g_tot,
-                            }
-                        )
-                        st.success("Data Supabase mein save ho gaya!")
-                    except Exception as e:
-                        st.error(f"Save error: {e}")
-
-            b1, b2, b3, b4 = st.columns(4)
-            if b1.button("Direct Tally", use_container_width=True):
-                ok, _ = push_to_tally(xml_out, tally_url)
-                st.success("Tally में गया!") if ok else st.error("Tally बंद है")
-
-            safe_inv = invoice_no.strip() or "invoice"
-            b2.download_button("XML", data=xml_out, file_name=f"{safe_inv}.xml", mime="application/xml", use_container_width=True)
-            b3.download_button("Invoice", data=doc_out, file_name=f"{safe_inv}.txt", mime="text/plain", use_container_width=True)
-            b4.link_button("WhatsApp", f"https://wa.me/?text={wa_msg}", use_container_width=True)
-
-            if upi_link:
-                st.code(upi_link, language="text")
-        else:
-            st.info("Left side se item add karein—live bill aur export buttons yahan dikhenge.")
-
-with tab_inv:
-    st.subheader("Inventory & Stock")
-    c1, c2, c3, c4, c5 = st.columns(5)
-    inv_name = c1.text_input("Name", key="inv_name")
-    inv_hsn = c2.text_input("HSN", key="inv_hsn")
-    inv_rate = c3.number_input("Rate", min_value=0.0, value=0.0, key="inv_rate")
-    inv_gst = c4.number_input("GST %", min_value=0.0, value=18.0, key="inv_gst")
-    inv_stock = c5.number_input("Stock", min_value=0.0, value=0.0, key="inv_stock")
-    if st.button("Save Stock Item"):
-        if inv_name.strip():
-            st.session_state.inventory.append(
-                {
-                    "name": inv_name.strip(),
-                    "hsn": inv_hsn.strip(),
-                    "rate": inv_rate,
-                    "gst": inv_gst,
-                    "stock": inv_stock,
-                }
-            )
-            st.rerun()
-    if st.session_state.inventory:
-        st.dataframe(st.session_state.inventory, use_container_width=True)
-    else:
-        st.info("Abhi koi stock item nahi hai.")
-
-with tab_exp:
-    st.subheader("Expenses")
-    e1, e2, e3 = st.columns(3)
-    exp_cat = e1.selectbox("Category", ["Rent", "Salary", "Electricity", "Transport", "Purchase", "Other"])
-    exp_note = e2.text_input("Note")
-    exp_amt = e3.number_input("Amount", min_value=0.0, value=0.0, step=10.0)
-    if st.button("Save Expense"):
-        if exp_amt > 0:
-            st.session_state.expenses.append(
-                {"Date": str(datetime.date.today()), "Category": exp_cat, "Note": exp_note.strip(), "Amount": exp_amt}
-            )
-            st.rerun()
-    if st.session_state.expenses:
-        st.dataframe(st.session_state.expenses, use_container_width=True)
-    else:
-        st.info("Abhi koi expense record nahi hai.")
-
-with tab_rep:
-    st.subheader("Reports & P&L")
-    sales_total = sum(x["Total"] for x in st.session_state.session_invoices if x["Type"] == "Sales")
-    tax_total = sum(x["Tax"] for x in st.session_state.session_invoices)
-    exp_total = sum(x["Amount"] for x in st.session_state.expenses)
-    net_pnl = sales_total - exp_total
-
-    r1, r2, r3, r4 = st.columns(4)
-    r1.metric("Sales", f"Rs. {sales_total:.2f}")
-    r2.metric("GST", f"Rs. {tax_total:.2f}")
-    r3.metric("Expenses", f"Rs. {exp_total:.2f}")
-    r4.metric("Net P&L", f"Rs. {net_pnl:.2f}")
-
-    if st.session_state.session_invoices:
-        st.dataframe(st.session_state.session_invoices, use_container_width=True)
-
-with tab_cloud:
-    st.subheader("Supabase Records")
-    if st.button("Refresh Records"):
+        qr = qrcode.QRCode(version=1, box_size=8, border=3)
+        qr.add_data(upi_link)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        qr_bytes = buf.getvalue()
+    except Exception:
+        source_label = "Fallback QR (offline ke liye requirements.txt mein qrcode[pil] rakhein)"
+        qr_url = "https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=" + urllib.parse.quote(upi_link)
         try:
-            sb = get_supabase()
-            firms = sb.table("firms").select("*").execute().data
-            invoices = sb.table("invoices").select("*").execute().data
-            st.write("Firms")
-            st.dataframe(firms, use_container_width=True)
-            st.write("Invoices")
-            st.dataframe(invoices, use_container_width=True)
-        except Exception as e:
-            st.error(f"Load error: {e}")
+            resp = requests.get(qr_url, timeout=6)
+            if resp.status_code == 200:
+                qr_bytes = resp.content
+        except Exception:
+            qr_bytes = None
+
+    if qr_bytes:
+        c_qr, c_info = st.columns([1, 1.4])
+        with c_qr:
+            st.image(qr_bytes, caption=f"Scan to Pay • ₹{amount:.2f}", width=220)
+            st.download_button(
+                "QR PNG Download",
+                data=qr_bytes,
+                file_name=f"{(invoice_no or 'invoice').strip()}_upi_qr.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        with c_info:
+            st.caption(source_label)
+            st.code(upi_link, language="text")
+    else:
+        st.error("QR image render nahi ho paayi. UPI link copy karke use karein.")
+        st.code(upi_link, language="text")
+
+
+def generate_bulk_invoices_csv(prefix, start_num, count, bill_date, voucher_type, party_name, base_amount):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["invoice_number", "date", "month", "voucher_
