@@ -1,5 +1,2 @@
-streamlit
-supabase
-qrcode[pil]
-pillow
-
+streamlit>=1.38.0
+supabase>=2.4.0
