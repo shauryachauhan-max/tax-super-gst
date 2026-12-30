@@ -15,22 +15,29 @@ def get_secret(key: str, default: str = "") -> str:
         return default
 
 
-@st.cache_resource
-def get_supabase_client() -> Client | None:
-    url = get_secret("SUPABASE_URL")
-    key = get_secret("SUPABASE_KEY")
-    if not url or not key:
-        return None
-    return create_client(url, key)
+def get_items_list() -> list[dict]:
+    items = st.session_state.get("items")
+    if not isinstance(items, list):
+        items = []
+        st.session_state["items"] = items
+    return items
 
 
 def init_state() -> None:
-    if "items" not in st.session_state:
-        st.session_state.items = []
-    if "voucher_count" not in st.session_state:
-        st.session_state.voucher_count = 0
+    get_items_list()
+    if not isinstance(st.session_state.get("voucher_count"), int):
+        st.session_state["voucher_count"] = 0
     if "last_payload" not in st.session_state:
-        st.session_state.last_payload = None
+        st.session_state["last_payload"] = None
+
+
+@st.cache_resource
+def get_supabase_client(url: str, key: str) -> Client | None:
+    clean_url = (url or "").strip()
+    clean_key = (key or "").strip()
+    if not clean_url or not clean_key:
+        return None
+    return create_client(clean_url, clean_key)
 
 
 def build_upi_link(upi_id: str, payee_name: str, amount: float, invoice_no: str) -> str:
@@ -71,20 +78,25 @@ def build_invoice_txt(record: dict) -> str:
 
 
 def post_to_supabase(record: dict) -> tuple[bool, str]:
-    supabase = get_supabase_client()
-    if supabase is None:
-        return False, "Missing SUPABASE_URL or SUPABASE_KEY in Streamlit Secrets."
-
-    invoice_row = {
-        "invoice_no": record["invoice_no"],
-        "party_name": record["party_name"],
-        "grand_total": record["grand_total"],
-        "einv_mode": get_secret("EINV_MODE", "MOCK"),
-        "items_json": json.dumps(record["items"]),
-        "created_at": record["created_at"],
-    }
+    url = get_secret("SUPABASE_URL")
+    key = get_secret("SUPABASE_KEY")
+    if not url or not key:
+        return False, "Secrets mein SUPABASE_URL ya SUPABASE_KEY missing hai."
 
     try:
+        supabase = get_supabase_client(url, key)
+        if supabase is None:
+            return False, "Supabase client initialize nahi ho saka."
+
+        invoice_row = {
+            "invoice_no": record["invoice_no"],
+            "party_name": record["party_name"],
+            "grand_total": record["grand_total"],
+            "einv_mode": get_secret("EINV_MODE", "MOCK"),
+            "items_json": json.dumps(record["items"]),
+            "created_at": record["created_at"],
+        }
+
         res = supabase.table("invoices").insert(invoice_row).execute()
         inserted_id = None
         if getattr(res, "data", None):
@@ -107,7 +119,7 @@ init_state()
 st.title("Tax Super GST Pro")
 
 col_m1, col_m2 = st.columns(2)
-col_m1.metric("Vouchers", st.session_state.voucher_count)
+col_m1.metric("Vouchers", st.session_state["voucher_count"])
 col_m2.metric("E-Invoice Mode", get_secret("EINV_MODE", "MOCK"))
 
 with st.expander("Party & Invoice Details", expanded=True):
@@ -125,10 +137,11 @@ with st.expander("Add Item", expanded=True):
 
     b1, b2 = st.columns([1, 1])
     if b1.button("Add Item", type="primary"):
+        items = get_items_list()
         taxable = qty * rate
         gst_amt = taxable * (gst_pct / 100.0)
         total = taxable + gst_amt
-        st.session_state.items.append(
+        items.append(
             {
                 "item": item_name.strip() or "ITEM",
                 "hsn": hsn.strip() or "0000",
@@ -142,12 +155,13 @@ with st.expander("Add Item", expanded=True):
             }
         )
     if b2.button("Clear"):
-        st.session_state.items = []
-        st.session_state.last_payload = None
+        st.session_state["items"] = []
+        st.session_state["last_payload"] = None
 
-if st.session_state.items:
-    st.dataframe(st.session_state.items, use_container_width=True)
-    grand_total = sum(x["total"] for x in st.session_state.items)
+items = get_items_list()
+if items:
+    st.dataframe(items, use_container_width=True)
+    grand_total = sum(float(x.get("total", 0.0)) for x in items)
 else:
     grand_total = 0.0
 
@@ -155,34 +169,43 @@ st.subheader("Grand Total")
 st.markdown(f"## Rs. {grand_total:.2f}")
 
 if st.button("Post Ledger", type="primary", use_container_width=True):
-    if not st.session_state.items:
+    items = get_items_list()
+    if not items:
         st.warning("Pehle kam se kam 1 item add karo.")
     else:
         record = {
             "invoice_no": invoice_no.strip() or "INV-001",
             "party_name": party_name.strip() or "DEMO TRADER",
             "grand_total": float(grand_total),
-            "items": list(st.session_state.items),
+            "items": list(items),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         ok, msg = post_to_supabase(record)
-        st.session_state.last_payload = record
+        st.session_state["last_payload"] = record
         if ok:
-            st.session_state.voucher_count += 1
+            st.session_state["voucher_count"] += 1
             st.success(f"Posted! {msg}")
         else:
             st.error(msg)
 
-if st.session_state.last_payload:
-    rec = st.session_state.last_payload
+last_payload = st.session_state.get("last_payload")
+if isinstance(last_payload, dict):
     d1, d2, d3 = st.columns(3)
-    d1.download_button("XML", data=build_invoice_xml(rec), file_name=f"{rec['invoice_no']}.xml")
-    d2.download_button("TXT", data=build_invoice_txt(rec), file_name=f"{rec['invoice_no']}.txt")
+    d1.download_button(
+        "XML",
+        data=build_invoice_xml(last_payload),
+        file_name=f"{last_payload['invoice_no']}.xml",
+    )
+    d2.download_button(
+        "TXT",
+        data=build_invoice_txt(last_payload),
+        file_name=f"{last_payload['invoice_no']}.txt",
+    )
     upi_url = build_upi_link(
         get_secret("OWNER_UPI_ID"),
-        rec["party_name"],
-        rec["grand_total"],
-        rec["invoice_no"],
+        last_payload["party_name"],
+        last_payload["grand_total"],
+        last_payload["invoice_no"],
     )
     d3.link_button("WhatsApp / UPI", url=upi_url)
     st.code(upi_url, language="text")
