@@ -1,8 +1,8 @@
 import json
 import urllib.parse
 from datetime import datetime, timezone
+import requests
 import streamlit as st
-from supabase import Client, create_client
 
 st.set_page_config(page_title="Tax Super GST Pro", layout="wide")
 
@@ -15,7 +15,7 @@ def get_secret(key: str, default: str = "") -> str:
         return default
 
 
-def get_items_list() -> list[dict]:
+def get_items() -> list[dict]:
     items = st.session_state.get("items")
     if not isinstance(items, list):
         items = []
@@ -23,21 +23,21 @@ def get_items_list() -> list[dict]:
     return items
 
 
+def get_pending() -> list[dict]:
+    pending = st.session_state.get("pending_invoices")
+    if not isinstance(pending, list):
+        pending = []
+        st.session_state["pending_invoices"] = pending
+    return pending
+
+
 def init_state() -> None:
-    get_items_list()
+    get_items()
+    get_pending()
     if not isinstance(st.session_state.get("voucher_count"), int):
         st.session_state["voucher_count"] = 0
     if "last_payload" not in st.session_state:
         st.session_state["last_payload"] = None
-
-
-@st.cache_resource
-def get_supabase_client(url: str, key: str) -> Client | None:
-    clean_url = (url or "").strip()
-    clean_key = (key or "").strip()
-    if not clean_url or not clean_key:
-        return None
-    return create_client(clean_url, clean_key)
 
 
 def build_upi_link(upi_id: str, payee_name: str, amount: float, invoice_no: str) -> str:
@@ -77,50 +77,65 @@ def build_invoice_txt(record: dict) -> str:
     return "\n".join(lines)
 
 
-def post_to_supabase(record: dict) -> tuple[bool, str]:
+def rest_insert(url: str, key: str, table: str, payload: dict) -> tuple[bool, str]:
+    endpoint = f"{url.rstrip('/')}/rest/v1/{table}"
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+    try:
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=15)
+        if resp.status_code in (200, 201):
+            data = resp.json() if resp.text else []
+            row_id = data[0].get("id") if isinstance(data, list) and data else "ok"
+            return True, str(row_id)
+        return False, f"HTTP {resp.status_code}: {resp.text}"
+    except Exception as exc:
+        return False, f"Network error: {exc}"
+
+
+def post_ledger_to_cloud(record: dict) -> tuple[bool, str]:
     url = get_secret("SUPABASE_URL")
     key = get_secret("SUPABASE_KEY")
     if not url or not key:
         return False, "Secrets mein SUPABASE_URL ya SUPABASE_KEY missing hai."
 
-    try:
-        supabase = get_supabase_client(url, key)
-        if supabase is None:
-            return False, "Supabase client initialize nahi ho saka."
+    invoice_row = {
+        "invoice_no": record["invoice_no"],
+        "party_name": record["party_name"],
+        "grand_total": record["grand_total"],
+        "einv_mode": get_secret("EINV_MODE", "MOCK"),
+        "items_json": json.dumps(record["items"]),
+        "created_at": record["created_at"],
+    }
 
-        invoice_row = {
-            "invoice_no": record["invoice_no"],
-            "party_name": record["party_name"],
-            "grand_total": record["grand_total"],
-            "einv_mode": get_secret("EINV_MODE", "MOCK"),
-            "items_json": json.dumps(record["items"]),
-            "created_at": record["created_at"],
-        }
+    ok_inv, info_inv = rest_insert(url, key, "invoices", invoice_row)
+    if not ok_inv:
+        return False, f"invoices insert failed -> {info_inv}"
 
-        res = supabase.table("invoices").insert(invoice_row).execute()
-        inserted_id = None
-        if getattr(res, "data", None):
-            inserted_id = res.data[0].get("id")
+    audit_row = {
+        "action": "POST_LEDGER",
+        "entity": "invoices",
+        "entity_id": info_inv,
+        "details": f"Posted {record['invoice_no']} for {record['party_name']} (Rs. {record['grand_total']:.2f})",
+        "created_at": record["created_at"],
+    }
+    ok_aud, info_aud = rest_insert(url, key, "audit_logs", audit_row)
+    if not ok_aud:
+        return True, f"Invoice saved (ID: {info_inv}), par audit_logs warning: {info_aud}"
 
-        audit_row = {
-            "action": "POST_LEDGER",
-            "entity": "invoices",
-            "entity_id": str(inserted_id or record["invoice_no"]),
-            "details": f"Posted {record['invoice_no']} for {record['party_name']} (Rs. {record['grand_total']:.2f})",
-            "created_at": record["created_at"],
-        }
-        supabase.table("audit_logs").insert(audit_row).execute()
-        return True, f"Saved to Supabase (invoices & audit_logs). ID: {inserted_id or 'ok'}"
-    except Exception as exc:
-        return False, f"Supabase error: {exc}"
+    return True, f"Saved to Supabase! Invoice ID: {info_inv}"
 
 
 init_state()
 st.title("Tax Super GST Pro")
 
-col_m1, col_m2 = st.columns(2)
-col_m1.metric("Vouchers", st.session_state["voucher_count"])
-col_m2.metric("E-Invoice Mode", get_secret("EINV_MODE", "MOCK"))
+m1, m2, m3 = st.columns(3)
+m1.metric("Vouchers", st.session_state["voucher_count"])
+m2.metric("Pending Queue", len(get_pending()))
+m3.metric("E-Invoice Mode", get_secret("EINV_MODE", "MOCK"))
 
 with st.expander("Party & Invoice Details", expanded=True):
     c1, c2 = st.columns(2)
@@ -137,7 +152,7 @@ with st.expander("Add Item", expanded=True):
 
     b1, b2 = st.columns([1, 1])
     if b1.button("Add Item", type="primary"):
-        items = get_items_list()
+        items = get_items()
         taxable = qty * rate
         gst_amt = taxable * (gst_pct / 100.0)
         total = taxable + gst_amt
@@ -158,7 +173,7 @@ with st.expander("Add Item", expanded=True):
         st.session_state["items"] = []
         st.session_state["last_payload"] = None
 
-items = get_items_list()
+items = get_items()
 if items:
     st.dataframe(items, use_container_width=True)
     grand_total = sum(float(x.get("total", 0.0)) for x in items)
@@ -169,7 +184,6 @@ st.subheader("Grand Total")
 st.markdown(f"## Rs. {grand_total:.2f}")
 
 if st.button("Post Ledger", type="primary", use_container_width=True):
-    items = get_items_list()
     if not items:
         st.warning("Pehle kam se kam 1 item add karo.")
     else:
@@ -180,13 +194,30 @@ if st.button("Post Ledger", type="primary", use_container_width=True):
             "items": list(items),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        ok, msg = post_to_supabase(record)
         st.session_state["last_payload"] = record
+        ok, msg = post_ledger_to_cloud(record)
         if ok:
             st.session_state["voucher_count"] += 1
             st.success(f"Posted! {msg}")
         else:
-            st.error(msg)
+            pending = get_pending()
+            pending.append(record)
+            st.error(f"Cloud error: {msg}")
+            st.info("Invoice Pending Queue mein save ho gaya hai — XML/TXT/UPI abhi bhi kaam karega.")
+
+pending = get_pending()
+if pending and st.button("Retry Pending Queue"):
+    remaining = []
+    synced = 0
+    for rec in pending:
+        ok, _ = post_ledger_to_cloud(rec)
+        if ok:
+            synced += 1
+            st.session_state["voucher_count"] += 1
+        else:
+            remaining.append(rec)
+    st.session_state["pending_invoices"] = remaining
+    st.info(f"Synced: {synced}, Still pending: {len(remaining)}")
 
 last_payload = st.session_state.get("last_payload")
 if isinstance(last_payload, dict):
