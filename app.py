@@ -577,4 +577,4 @@ with tab4:
                     {
                         "firm_id": st.session_state["firm_id"],
                         "name": p_name.strip(),
-                        "gstin": p_gstin.strip(
+                        "gstin": p_gstin.strip()
