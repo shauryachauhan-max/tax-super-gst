@@ -576,5 +576,5 @@ with tab4:
                 sb.table("parties").insert(
                     {
                         "firm_id": st.session_state["firm_id"],
-                        "name": p_name.strip(),
-                        "gstin": p_gstin.strip(
+                        "name": p_name.strip()
+                        
