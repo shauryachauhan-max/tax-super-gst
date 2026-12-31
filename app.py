@@ -1,5 +1,3 @@
-Replace the entire contents of app.py with this exact, complete, syntax-valid Python code (no omissions, no ellipses, no extra text):
-
 import hashlib
 import json
 import socket
@@ -577,3 +575,6 @@ with tab4:
             try:
                 sb.table("parties").insert(
                     {
+                        "firm_id": st.session_state["firm_id"],
+                        "name": p_name.strip(),
+                        "gstin": p_gstin.strip(
